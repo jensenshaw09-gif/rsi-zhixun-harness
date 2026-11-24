@@ -1,0 +1,159 @@
+{
+  "version": "u0-freeze-v2",
+  "sources": [
+    {
+      "path": "D:\\比赛资料\\研发重启\\优化升级方案_DSH与评分提升.md",
+      "sha256": "3930c04e3b4958711425762f41befea02ef834f1f257feb92d74fc606ba7b5d8",
+      "status": "present",
+      "source": "冻结方案"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\budget-adjustment-001.json",
+      "sha256": "d428c597f8179cf1c5534ae20ebd71a9e975f5e73ea01c3d99bcdead849adb9a",
+      "status": "historical source; superseded by budget-adjustment-003",
+      "source": "Root时间调整"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\budget-adjustment-002.json",
+      "sha256": "f707c8f646761fdeb924e7a7111fa3b1ce6ed44751f3982e09449a9b39be62d8",
+      "size": 1393,
+      "source": "Root delegated reallocation",
+      "status": "historical source; superseded by budget-adjustment-003",
+      "version": "DSH-budget-adjustment-002"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\budget-adjustment-003.json",
+      "sha256": "f978aebc4fe517bd884bc9da140138b4a5365300add003c25c19cf9c25e7aa7a",
+      "size": 1398,
+      "source": "Root delegated latest time allocation",
+      "status": "current; supersedes adjustments 001 and 002",
+      "version": "DSH-budget-adjustment-003"
+    }
+  ],
+  "hard_total": {
+    "inference_attempts": 300,
+    "tokens": 2000000,
+    "train_attempts": 220,
+    "cpu_seconds": 18000,
+    "wall_hours": 16,
+    "new_disk_bytes": 10000000000
+  },
+  "allocations": {
+    "U0": {
+      "inference_attempts": 0,
+      "tokens": 0,
+      "train_attempts": 0,
+      "cpu_seconds": 120,
+      "wall_hours": 2,
+      "new_disk_bytes": 200000000
+    },
+    "U1": {
+      "inference_attempts": 6,
+      "tokens": 57600,
+      "train_attempts": 2,
+      "cpu_seconds": 1200,
+      "wall_hours": 4,
+      "new_disk_bytes": 1000000000
+    },
+    "U2": {
+      "inference_attempts": 24,
+      "tokens": 230400,
+      "train_attempts": 12,
+      "cpu_seconds": 1200,
+      "wall_hours": 2,
+      "new_disk_bytes": 1000000000
+    },
+    "U3": {
+      "inference_attempts": 24,
+      "tokens": 230400,
+      "train_attempts": 12,
+      "cpu_seconds": 1500,
+      "wall_hours": 2,
+      "new_disk_bytes": 1000000000
+    },
+    "U4": {
+      "inference_attempts": 120,
+      "tokens": 1152000,
+      "train_attempts": 150,
+      "cpu_seconds": 12000,
+      "wall_hours": 4,
+      "new_disk_bytes": 5000000000
+    },
+    "U5": {
+      "inference_attempts": 0,
+      "tokens": 0,
+      "train_attempts": 0,
+      "cpu_seconds": 1500,
+      "wall_hours": 0.5,
+      "new_disk_bytes": 1000000000
+    },
+    "U6": {
+      "inference_attempts": 0,
+      "tokens": 0,
+      "train_attempts": 0,
+      "cpu_seconds": 480,
+      "wall_hours": 1,
+      "new_disk_bytes": 800000000
+    },
+    "shared_reserve": {
+      "inference_attempts": 24,
+      "tokens": 230400,
+      "train_attempts": 14,
+      "cpu_seconds": null,
+      "wall_hours": null,
+      "new_disk_bytes": null
+    },
+    "root_keepalive": {
+      "inference_attempts": 100,
+      "tokens": 3200,
+      "train_attempts": 0,
+      "cpu_seconds": null,
+      "wall_hours": 0.5,
+      "new_disk_bytes": null
+    }
+  },
+  "allocated": {
+    "inference_attempts": 298,
+    "tokens": 1904000,
+    "train_attempts": 190
+  },
+  "unallocated": {
+    "inference_attempts": 2,
+    "tokens": 96000,
+    "train_attempts": 30,
+    "permission": "仅未知费用占用或明确记录新预算版本，不自动产生免费实验"
+  },
+  "window": {
+    "start": "2026-11-13T16:18:00+08:00",
+    "deadline": "2026-11-14T08:18:00+08:00",
+    "u0_deadline_including_archive": "2026-11-13T18:18:00+08:00",
+    "basis": "budget-adjustment-003 supersedes 001 and 002: only U0 2h and U5 0.5h changed; 16h total unchanged; 16:18 conservative planning anchor"
+  },
+  "limits": {
+    "formal_input_plus_max_output_tokens": 9600,
+    "per_round_model_attempts": 3,
+    "industrial_candidates_per_round": 1,
+    "U4_episode_attempts": 12,
+    "U4_episode_tokens": 115200,
+    "readonly_noninference_http_attempts": 1000,
+    "http_timeout_seconds": 30,
+    "ack_queries_per_operation": 2,
+    "keepalive_interval_min_seconds": 600,
+    "keepalive_max_attempts": 100,
+    "keepalive_max_tokens_per_attempt": 32,
+    "linux_cpu": 4,
+    "linux_memory_bytes": 8000000000,
+    "per_run_output_bytes": 1000000000,
+    "container_tmp_bytes": 268435456,
+    "extra_build_cache_bytes": 8000000000
+  },
+  "rules": "原目标统计约 763 万 tokens、25 小时 6 分钟，含早期开发与恢复。此统计不能换算为精确美元费用，但足以要求本阶段控制工具维护、上下文和重复验证。\n\n以下是下一次实施的默认硬上限建议，U0在没有新效果前校准冻结；只能因测量压缩计划或明确记录新的预算版本，不靠换run ID清零：\n- 训练师研究总额：2,000,000 输入＋输出 tokens、300 次推理attempt（生成/摘要/真实重试/保活）、220 次工业训练尝试，以先耗尽者为准；失败和预留都计入。这里300不是所有HTTP网络包数量。\n- 默认单轮最多 1 个工业候选、最多 3 次模型服务请求（含诊断/摘要/重试），预留终结与结果写入资源。成功只需要一次调用时不追加无意义解释调用。\n- 模型请求必须按最终模板、工具 schema、历史和输出预留精确核容量；输入建议目标 8K tokens，属于优化目标而非任意截断许可。\n- 工业运行遵守 Linux 4 CPU、8,000,000,000 bytes 的本地保守验证口径；Node、Python、日志和子进程在同一计量边界内。外部模型算力单列，不能记为零。\n- 单包工具修复最多 30 分钟、同类失败最多两次；超限隔离该工具并使用等价受控路径，或报告必要阻断，不能转为无限基础设施重建。\n- DSH 接入阶段上限 4 小时；若仍无真实闭环，停止扩大集成范围，保留可复现失败与下一步。全升级计划先按 16 小时开发窗口组织，验收范围不因超时自动变成完成。\n- 研发代理成本与训练师调用成本分账。Root 记录可得用量、调度次数和时间；服务不提供的费用标 unknown，不承诺无法执行的精确拦截。\n\n所有客户端模型网络出口统一经过受信调用准入。DSH 的压缩、重试和子会话请求必须经过同一计费链；不能证明这一点的功能保持关闭。只能保证受控出口的请求/预留上界，无法从客户端证明服务商内部无额外推理或重试，这部分实际设备与货币费用保持unknown，不声称全面计量。\n\n请求准入使用与实际模型/工具序列化一致的服务模板与tokenizer，或可证明覆盖完整请求的保守上界；仅按字符长度猜测不作为硬帽依据。取不到可信计数或实际usage与声明容量不一致时，在下一请求前阻断。input上界＋max_output、请求次数与工业候选次数先事务预留成功，再发网络请求或启动训练。\n\n超时/缺usage时按完整预留继续占用额度，不因客户端取消或进程退出退还；查到可信结算后才能调整。重复operation读取已持久结果不会新增训练；实际发出的第二次HTTP模型尝试是新的计费attempt，即使业务request相同也必须另作预留。不能把幂等业务ID当作免费重试。缺失实际成本不支持资源改善结论，必要依赖结果未知则停止该链。\n\nprops/template/tokenize等确定不触发推理的只读HTTP另限1,000次，每次超时不超过30秒且受包剩余时限约束，失败重试也占次数；identity稳定的props/template可按模型revision缓存，计数仍针对每个最终请求。若探测实际触发推理，就归入300次和tokens账。它们的CPU/wall与网络开销不能免费；平台query/ACK另按operation去重并限每操作两次主动查询，超限进入uncertain，不无限轮询。\n\n预算必须按下表分配，不能把“每轮最多3次”乘满后仍承诺总预算可完成。表中服务请求均指推理attempt。每个正式请求的输入＋最大输出不得超过9,600 tokens；完整序列化输入不满足时先减少非必需材料或按需检索，不能截掉身份、规则和证据。U4 默认每轮一次决策调用，真实结果进入下一轮；额外诊断/压缩/重试统一从24次储备扣除，储备用尽即使用当前已验证信息做keep或停止，不追加免费调用。\n\n| 配额用途 | 最多服务请求 | token预留上界 | 最多工业训练尝试 |\n|---|---:|---:|---:|\n| U0只读冻结 | 0 | 0 | 0 |\n| U1两轮真实A链 | 6 | 57,600 | 2 |\n| U2：N/D×三任务×两轮 | 24 | 230,400 | 12 |\n| U3：两候选，每候选与基准各三任务一轮探针 | 24 | 230,400 | 12 |\n| U4：R/N/F一次＋预冻结F额外两planner seed，R轨迹配对复用 | 120 | 1,152,000 | 150 |\n| 统一重试/诊断/修复回归储备 | 24 | 230,400 | 14 |\n| Root保活：16小时窗口内最多100次，每次至多32 tokens | 100 | 3,200 | 0 |\n| 已分配合计 | 298 | 1,904,000 | 190 |\n| 未分配余量，仅用于未知费用占用或明确的新预算版本 | 2 | 96,000 | 30 |\n\nU4实际最多150个方法轮次：R三任务各10轮共30轮不调用LLM，N三任务一次共30轮，F三任务三次共90轮；学习方案共120轮按默认一次调用计。撤销的R重复60次训练同时从原总帽280降至220、已分配250降至190，不能变成新候选额度。CPU/wall表保留保守停止上限，U0按删除工作量收紧实际包分配，不扩大实验范围。\n\n训练数是train动作的上界，keep不伪造训练。U5复用同一最终冻结镜像中的U4运行，不另加全量实验；构建改变导致无法复用时先核必要重验预算，不能把30轮重验塞进14次训练储备。\n\n所有包还共用以下有限资源信封。CPU为本项目可归属进程树的累计CPU秒，wall为实际经过时间，两者不得按4CPU直接相互替代；以下是停止上限，不是保证按时完成的估计。U0须用已有同类测量检查必交运行能否装入，并冻结截止时间；不适配时在效果发生前删减可选范围或提出明确新预算。\n\n| 包 | 可归属CPU秒上限 | 包经过时间上限（含本包归档） | 新产物空间上限 |\n|---|---:|---:|---:|\n| U0 | 120 | 0.5小时 | 0.2GB |\n| U1 | 1,200 | 4小时 | 1GB |\n| U2 | 1,200 | 2小时 | 1GB |\n| U3 | 1,500 | 2小时 | 1GB |\n| U4 | 12,000 | 4小时 | 5GB |\n| U5 | 1,500 | 2小时 | 1GB |\n| U6 | 480 | 1小时 | 0.8GB |\n| 合计 | 18,000 | 15.5小时，另留0.5小时Root收尾 | 10GB |\n\n总经过时间16小时优先于并行包时长；未用额度只能由Root在总额内显式重分配，不能每包重新领取总额。单个运行输出最多1GB，临时目录单容器256MiB，新增构建缓存另限8GB；当前已封存成果不计入新增量，也不能删除它们腾空间。容量不足即停写新实验，清理仅限确认可重建的本次临时对象，不用全局Docker清理。\n\n计量覆盖模型等待、训练、父/候选/静态参考预测、DSH/日志进程、结果写入、构建、检查与归档；分项不得重复相加已重叠wall。容器cgroup与外部监督器联合记录，从启动到所有owned进程退出，保留最终退出状态；采不到退出尾部就写明确coverage缺口，不能称全成本已测。共享daemon、外部设备或无法归属的工作标unknown，并以包截止/空间限制约束；unknown不能用于声称该维度节省。所有模型服务也受同一包截止约束，不能在超时后后台无限跑新请求。\n\n预算不足时依次取消第二个U3候选、非必要诊断和非关键消融；U1真实DSH接入、最终版本真实证据、数据合法性和日志不可取消。仍不足则明确交付已验范围并将完整比较标为未完成，保留配额和缺口；不得将少seed或少轮次伪称完整。新预算需要说明新增范围与余额，不得追认已超支效果。",
+  "notes": "U5/U6无独立模型或训练配额；复用，空值表示未分配而非实际为零。",
+  "supersedes_candidate": {
+    "path": "D:\\比赛资料\\研发重启\\chat_room\\tasks\\TASK-20261113-d4d14f25\\branches\\P2\\workspace\\chat_room\\tasks\\TASK-P2\\branches\\BRANCH-e8a2bcaf77f66b6b\\workspace\\contracts\\dsh-upgrade\\budget.json",
+    "sha256": "691dd020538e5d36b61424d71452e59fc5aa7b7c740be9e0c5a002dfd9bfdc21",
+    "size": 11862
+  },
+  "historical_source_note": "The rules field preserves original budget source verbatim, including its historical wall allocation table. The allocations and window fields apply the newer adjustment-003, which changes only U0/U5 wall allocation, without changing overall ceilings or original acceptance. Historical run IDs/output directories cannot be reused for new writes.",
+  "role_dispatch_accounting": "Original U0 nine role dispatches, all failures and costs remain recorded; hard cap 32, at most 23 remain for the new controller; no reset or implied free retries."
+}

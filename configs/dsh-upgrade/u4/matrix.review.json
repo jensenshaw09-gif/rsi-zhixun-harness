@@ -1,0 +1,75 @@
+{
+  "schema": "u4-v2-review-matrix-template",
+  "status": "template_not_executable_or_frozen",
+  "global_deadline": null,
+  "package_caps": {
+    "model_attempts": 72,
+    "reserved_tokens": 691200,
+    "industrial_training_attempts": 90,
+    "cpu_seconds": 12000,
+    "new_output_bytes": 5000000000
+  },
+  "ordered_method_task_groups": [
+    "R/A",
+    "R/B",
+    "R/C",
+    "H0/A",
+    "H0/B",
+    "H0/C",
+    "F/A",
+    "F/B",
+    "F/C"
+  ],
+  "rounds_per_group": 10,
+  "rule_baseline_R": "U0 m1-fixed-v1, no model calls; reuse only if all required identities and trajectory are proven identical; otherwise execute fresh under budget.",
+  "learning_protocol": {
+    "per_episode_baseline_calls": 11,
+    "first_round": [
+      "summary",
+      "final"
+    ],
+    "rounds_2_to_10": [
+      "final"
+    ],
+    "shared_extra_calls_if_F_distinct": 6,
+    "guard": "preserve all remaining final calls before any detail"
+  },
+  "if_F_distinct_from_H0": {
+    "method_rounds": 90,
+    "learning_episodes": 6,
+    "baseline_model_attempts": 66,
+    "model_attempts_including_shared_reserve_max": 72
+  },
+  "if_F_equals_H0": {
+    "method_rounds": 60,
+    "learning_episodes": 3,
+    "baseline_model_attempts": 33,
+    "rule": "deduplicate by frozen content identity; omit F executions and duplicate curves, retain unused budget; assess H0 against R only; no new seed or candidate"
+  },
+  "identity_fields_for_each_group": {
+    "run_id": null,
+    "episode_id": null,
+    "output_dir": null,
+    "official_initial_parent_sha256": null,
+    "released_sequence_sha256": null,
+    "method_sha256": null,
+    "gate_sha256": null,
+    "case_manifest_sha256": null
+  },
+  "freeze_before_first_result": "source, image, plugin, profile, model and template observations, sample settings, input mapping, cases, ordering, gate and resource limits; F is selected only from U3 evidence.",
+  "isolation": "same official task start and released sequence; each episode follows its own actual adopted parent; no cross-arm or U4-result feedback to frozen cases",
+  "unknowns": [
+    "F selection and its identity",
+    "actual run IDs and input/model hashes",
+    "formal platform network capability",
+    "actual results"
+  ],
+  "admission": "review template is not runnable; stage validation now exists but no real production configuration or final deployment acceptance is established",
+  "plugin_review": {
+    "bundle_sha256": null,
+    "plugin_sha256": null,
+    "profile_sha256": null,
+    "review_receipt": null,
+    "required": "independent review of frozen exact bytes and actual native hook; fixture does not establish Linux execution"
+  }
+}

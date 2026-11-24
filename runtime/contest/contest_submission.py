@@ -1,0 +1,274 @@
+"""Official contest_harness 1.0.4 boundary for the frozen industrial trainer."""
+
+from collections import Counter
+from functools import lru_cache
+import hashlib
+import importlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+import numpy as np
+
+from trainer_harness.evaluation.api import CLASSES, POLICY, gate
+from trainer_harness.executor.api import execute_under_host_limits
+from trainer_harness.executor.checkpoint import BASELINES, inspect, sha256
+from trainer_harness.executor.predict_worker import validate_payload
+from trainer_harness.executor.train import PACKS
+from trainer_harness.planner.adapter import SYSTEM, validate_action
+
+
+TASKS = ("classification", "regression")
+CONTRACTS = {"A": ("classification", "macro_f1", "higher"),
+             "B": ("regression", "rmse", "lower"),
+             "C": ("regression", "rmse", "lower")}
+PREDICT_ARGV = ("python3", "/app/harness.py", "predict")
+BASELINE_ROOT = Path("/opt/official-baselines")
+WORKSPACE = Path("/workspace")
+SEED = 42
+MAX_PROJECTION_BYTES = 128 * 1024 * 1024
+
+
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                      separators=(",", ":"))
+
+
+@lru_cache(maxsize=len(PACKS))
+def _baseline(dataset):
+    directory = BASELINE_ROOT / PACKS[dataset] / "baselines"
+    namespace = f"_contest_baseline_{dataset}"
+    spec = importlib.util.spec_from_file_location(namespace, directory / "__init__.py",
+                                                 submodule_search_locations=[str(directory)])
+    package = importlib.util.module_from_spec(spec)
+    sys.modules[namespace] = package
+    spec.loader.exec_module(package)
+    return (importlib.import_module(f"{namespace}.model").Model,
+            importlib.import_module(f"{namespace}.predict").predict)
+
+
+def _model_payload(dataset, model, inputs):
+    payload = _baseline(dataset)[1](model, inputs)
+    validate_payload(dataset, payload)
+    if dataset == "A":
+        scores = payload["outputs"]
+        winner = max(range(len(scores)), key=lambda index: scores[index]["score"])
+        top = scores[winner]["score"]
+        # NumPy argmax selects the first tied class. Retain that decision and
+        # produce a unique maximum, as the SDK's classification contract requires.
+        for index, item in enumerate(scores):
+            if index != winner and item["score"] == top:
+                item["score"] = math.nextafter(top, 0.0)
+    return payload
+
+
+def _parent(rnd):
+    paths = rnd.parent.descriptor["checkpoint_paths"]
+    if len(paths) != 1:
+        raise ValueError("expected one declared industrial checkpoint")
+    parent = rnd.parent.path(paths[0])
+    identity = inspect(parent, rnd.dataset_key)
+    if identity["sha256"] != rnd.parent.checkpoint_sha256.removeprefix("sha256:"):
+        raise ValueError("parent checkpoint digest does not match the start frame")
+    if rnd.round_index == 1 and identity["sha256"] != BASELINES[rnd.dataset_key]:
+        raise ValueError("first round requires the frozen official baseline")
+    return parent, identity
+
+
+def _projection(rows, path, task):
+    seen = set()
+    support = Counter()
+    byte_count = 0
+    with path.open("xb") as stream:
+        for row in rows:
+            identity = row["id"]
+            answer = row["answer"]
+            if not identity or identity in seen or not isinstance(row["inputs"], (dict, list)):
+                raise ValueError("invalid or duplicate public sample")
+            if task == "classification":
+                if not isinstance(answer, str) or answer not in CLASSES:
+                    raise ValueError("invalid public class label")
+                support[answer] += 1
+            elif type(answer) not in (int, float) or not math.isfinite(answer) or answer < 0:
+                raise ValueError("invalid public regression target")
+            seen.add(identity)
+            line = (_encode({"id": identity, "inputs": row["inputs"], "answer": answer}) + "\n").encode()
+            byte_count += len(line)
+            if byte_count > MAX_PROJECTION_BYTES:
+                raise ValueError("public projection exceeds the frozen baseline file limit")
+            stream.write(line)
+    return {"path": str(path), "sha256": sha256(path), "rows": len(seen)}, seen, dict(support)
+
+
+def _classification_evidence(dataset, checkpoint, selection):
+    model = _baseline(dataset)[0].load(checkpoint)
+    expected = Counter()
+    predicted = Counter()
+    true_positive = Counter()
+    digest = hashlib.sha256()
+    with Path(selection["path"]).open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            scores = _model_payload(dataset, model, row["inputs"])["outputs"]
+            prediction = max(scores, key=lambda item: item["score"])["label"]
+            label = row["answer"]
+            expected[label] += 1
+            predicted[prediction] += 1
+            if label == prediction:
+                true_positive[label] += 1
+            digest.update((_encode({"id": row["id"], "outputs": scores}) + "\n").encode())
+    support = {label: expected[label] for label in CLASSES}
+    class_f1 = {label: 2 * true_positive[label] / max(1, expected[label] + predicted[label])
+                for label in CLASSES}
+    return {"checkpoint_sha256": sha256(checkpoint), "prediction_sha256": digest.hexdigest(),
+            "selection_sha256": selection["sha256"], "rows": selection["rows"], "task_id": dataset,
+            "status": "ok", "label_status": "available", "units": "class", "entity_count": None,
+            "support": support, "metrics": {"macro_f1": sum(class_f1.values()) / len(CLASSES),
+                                             "class_f1": class_f1}}
+
+
+def _model(rnd, instruction, context):
+    return rnd.model([{"role": "system", "content": instruction},
+                      {"role": "user", "content": _encode(context)}],
+                     max_tokens=min(1024, rnd.max_output_tokens), temperature=0,
+                     enable_thinking=False)
+
+
+def _finish(rnd, selection, reason, *, hypothesis="保守续训并保护公开验证表现。",
+            change="保留当前检查点。", configuration=None):
+    rnd.finish(selected_artifact_id=selection, hypothesis=hypothesis, change_summary=change,
+               reason=reason, configuration=configuration or {}, seed=SEED,
+               history_ids=list(rnd.history_ids), model_call_ids=list(rnd.call_ids))
+
+
+def _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root):
+    # Leave room for public validation, candidate upload and round acknowledgement.
+    elapsed = time.monotonic() - timestamp
+    remaining = (rnd.wall_seconds if rnd.wall_seconds is not None else 120) - elapsed
+    wall_seconds = min(120, remaining - 30)
+    if wall_seconds < 5:
+        return None
+    action_id = f"sdk-{rnd.dataset_key}-{rnd.round_index}"
+    spec = {"schema_version": 1, "task_id": rnd.dataset_key, "round_id": rnd.round_index,
+            "from_baseline": rnd.round_index == 1, "candidate_id": action_id, "attempt_id": action_id,
+            "source_root": str(BASELINE_ROOT), "python_executable": sys.executable,
+            "parent_checkpoint": str(parent), "parent_checkpoint_sha256": identity["sha256"],
+            "train_manifest": training, "selection_manifest": selection,
+            "extra_epochs": action["extra_epochs"], "learning_rate_multiplier": action["learning_rate_multiplier"],
+            "batch_size": action["batch_size"],
+            "budget": {"wall_seconds": wall_seconds, "cpu_seconds": wall_seconds,
+                       "memory_bytes": 2 * 1024**3, "disk_bytes": 128 * 1024**2}}
+    return execute_under_host_limits(spec, str(root / "industrial"))
+
+
+def _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action):
+    current = rnd.parent.artifact_id
+    configuration = {key: action[key] for key in ("extra_epochs", "learning_rate_multiplier", "batch_size")}
+    trained = _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root)
+    if trained is None or trained["status"] != "completed":
+        print("industrial outcome:", None if trained is None else trained["error"], file=sys.stderr)
+        return _finish(rnd, current, "训练时间不足，或训练与检查点校验未通过。",
+                       hypothesis=action["hypothesis"], configuration=configuration)
+
+    candidate = Path(trained["checkpoint_path"])
+    parent_evidence = _classification_evidence(rnd.dataset_key, parent, selection)
+    candidate_evidence = _classification_evidence(rnd.dataset_key, candidate, selection)
+    decision = gate(rnd.dataset_key, parent_evidence, candidate_evidence, {
+        "artifact_valid": True, "data_legal": True, "selection_legal": True, "budget_ok": True,
+    }, POLICY)
+    if decision["decision"] != "adopt_candidate":
+        return _finish(rnd, current, "公开验证保护门要求保留父模型。" + decision["primary_reason"],
+                       hypothesis=action["hypothesis"], configuration=configuration)
+
+    change = "从已核验父检查点继续相同 CPU 模型训练，保持 Adam 状态、归一化和随机种子。"
+    submitted = rnd.submit_candidate(candidate.parent, hypothesis=action["hypothesis"],
+                                     change_summary=change, configuration=configuration, seed=SEED,
+                                     checkpoint_paths=["checkpoint.npz"], predict_argv=PREDICT_ARGV)
+    summary = submitted.get("summary")
+    platform_metrics = summary.get("metrics", {}) if isinstance(summary, dict) else {}
+    metric_name = CONTRACTS[rnd.dataset_key][1]
+    primary = platform_metrics.get(metric_name) if isinstance(platform_metrics, dict) else None
+    if type(primary) not in (int, float) or not math.isfinite(primary) or not 0 <= primary <= 1:
+        return _finish(rnd, current, "候选已提交测量，回执未提供可用于比较的主指标。",
+                       hypothesis=action["hypothesis"], configuration=configuration)
+
+    reply = _model(rnd, 'Choose "keep" or "candidate". Return exactly {"selection":"keep"} or '
+                        '{"selection":"candidate"}. Adopt only if public validation supports it.',
+                   {"gate": decision["primary_reason"], "parent_public_metrics": parent_evidence["metrics"],
+                    "candidate_public_metrics": candidate_evidence["metrics"],
+                    "platform_candidate_metric": {metric_name: primary}})
+    try:
+        choice = json.loads(reply.text)
+    except ValueError:
+        choice = None
+    adopt = choice == {"selection": "candidate"} and primary - parent_evidence["metrics"]["macro_f1"] >= 0.002
+    if not adopt:
+        return _finish(rnd, current, "最终模型回执或平台公开主指标未满足候选采用条件。",
+                       hypothesis=action["hypothesis"], configuration=configuration)
+    return _finish(rnd, submitted["artifact_id"], "平台公开主指标和本地保护门均满足阈值，模型回复选择候选。",
+                   hypothesis=action["hypothesis"], change=change, configuration=configuration)
+
+
+def train(rnd):
+    """Read one official round, gate one constrained proposal, and finish once."""
+    timestamp = time.monotonic()
+    task, metric, direction = CONTRACTS[rnd.dataset_key]
+    if rnd.task.get("task") != task or rnd.task.get("metric", metric) != metric or rnd.task.get("metric_direction", direction) != direction:
+        raise ValueError("task contract does not match the frozen industrial profile")
+    parent, identity = _parent(rnd)
+    history = rnd.history()
+    with tempfile.TemporaryDirectory(prefix="contest-round-", dir=WORKSPACE) as directory:
+        root = Path(directory)
+        training, train_ids, train_support = _projection(rnd.data.training_rows(), root / "train.jsonl", task)
+        selection, selection_ids, selection_support = _projection(rnd.data.validation_rows(), root / "validation.jsonl", task)
+        if not train_ids.isdisjoint(selection_ids):
+            raise ValueError("official train and validation IDs overlap")
+        # The official projection does not expose group identity. Do not infer it from IDs.
+        coverage = task == "classification" and all(selection_support.get(label, 0) >= 5 for label in CLASSES)
+        context = {"task_id": rnd.dataset_key, "task": task, "primary_metric": metric, "round": rnd.round_index,
+                   "parent_epochs": identity["epochs"], "parent_steps": identity["steps"],
+                   "released_train_rows": training["rows"], "public_validation_rows": selection["rows"],
+                   "training_class_support": train_support, "validation_class_support": selection_support,
+                   "protection_coverage_available": coverage,
+                   "history_count": len(history), "recent_history_ids": [item["id"] for item in history[-5:]]}
+        reply = _model(rnd, SYSTEM + " Keep when training rows are empty or protection coverage is unavailable.", context)
+        try:
+            action = validate_action(reply.text, rnd.dataset_key)
+        except ValueError:
+            return _finish(rnd, rnd.parent.artifact_id, "模型回复未通过受限动作校验，保留父模型。")
+        if action["kind"] == "keep":
+            return _finish(rnd, rnd.parent.artifact_id, "模型回复选择保留父模型。" + action["stop_reason"])
+        if not training["rows"] or not coverage:
+            return _finish(rnd, rnd.parent.artifact_id, "公开投影缺少原保护门所需的类别支持或实体覆盖证据。",
+                           hypothesis=action["hypothesis"])
+        return _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action)
+
+
+@lru_cache(maxsize=1)
+def _prediction_model(checkpoint, expected_dataset):
+    if expected_dataset is None:
+        with np.load(checkpoint, allow_pickle=False) as data:
+            expected_dataset = json.loads(str(data["metadata"]))["profile"]
+    if expected_dataset not in PACKS:
+        raise ValueError("checkpoint profile is unsupported")
+    inspect(checkpoint, expected_dataset)
+    return expected_dataset, _baseline(expected_dataset)[0].load(checkpoint)
+
+
+def predict(sample, model_dir):
+    """Return one SDK-shaped prediction from the mounted selected checkpoint."""
+    root = Path(model_dir).resolve(strict=True)
+    relative_or_absolute = Path(os.environ.get("CONTEST_ARTIFACT_PATH", "checkpoint.npz"))
+    candidate = root / relative_or_absolute
+    checkpoint = candidate.resolve(strict=True)
+    if candidate.is_symlink() or not checkpoint.is_relative_to(root) or not checkpoint.is_file():
+        raise ValueError("selected checkpoint is outside the model mount or not a regular file")
+    dataset, model = _prediction_model(checkpoint, sample.dataset_key)
+    if sample.task != CONTRACTS[dataset][0]:
+        raise ValueError("sample task does not match the selected checkpoint")
+    return _model_payload(dataset, model, sample.inputs)

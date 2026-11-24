@@ -1,0 +1,35 @@
+# 智训引擎参赛源码
+
+提交方案从 U5 独立验收并封存的 F=H0 派生，使用赛事 Contest Harness SDK 1.0.4。训练师由赛事宿主网关调用 `Qwen/Qwen3.8-27B`。工业模型沿用 CPU 基线结构，按平台父检查点续训。历史 U4/U5 的实验使用当时的开发模型服务，其结果作为公开开发证据。
+
+| 路径 | 内容 |
+|---|---|
+| `runtime/contest/contest_submission.py` | 训练、预测、宿主模型调用、候选上传和结束回执 |
+| `src/trainer_harness/executor/` | CPU 续训、检查点与进程资源约束 |
+| `src/trainer_harness/evaluation/` | 漂移诊断、公开验证指标和采用保护门 |
+| `src/trainer_harness/planner/` | 训练师动作定义与受限超参校验 |
+| `configs/dsh-upgrade/u4/matrix.review.json` | 历史 R/H0 对照的任务矩阵 |
+| `runtime/contest/` | 镜像构建、依赖锁、离线模拟宿主测试和 PyTRIO 凭证预检 |
+
+## 构建与运行
+
+需要 Docker Desktop Linux Engine / Buildx、赛方 `contest-harness-sdk-1.0.4.tar.gz` 原包，以及同一父目录下的官方 `cpu-a-guide-20261110-v1`、`cpu-b-rul-20261110-v1`、`cpu-c-guide-20261110-v1` 基线代码。构建只读取三个包 `baselines/` 中的模型源码、预测入口和配置。源代码 ZIP 从封存目录按发布清单打包。历史文件仓库中的开发配置和产物由队伍另存。
+
+在源码目录用 PowerShell 运行：
+
+```powershell
+.\runtime\contest\build.ps1 -SdkArchive $sdk -OfficialBaselines $baselines -OutputTar .\harness.tar
+docker run --rm --network none --read-only zhixun-harness:1.0.4-h0 python3 /app/harness.py describe
+```
+
+赛事宿主分别运行 `python3 /app/harness.py describe`、`train` 或 `predict`。`train` 消费 `start` 与 RPC 响应帧，`predict` 读取逐条样本并立即输出。协议输出走 stdout，运行诊断走 stderr。
+
+训练数据用于梯度更新，验证数据用于诊断和选择。A 在类别覆盖满足保护门时可尝试受限续训。B/C 的历史实体门依赖工况或数据来源分组，当前官方投影只承诺 `id`、`inputs`、`answer`，迁移入口在分组证据缺失时保留父检查点。预测支持 A、B、C。模型返回的受限动作、公开指标以及最终采用需要按镜像逻辑逐轮核对。
+
+## 验证与凭证
+
+离线模拟宿主可使用 `runtime/contest/smoke_test.py --help`。运行时提供 SDK 原包、官方基线源码目录和含合法公开投影与初始检查点的测试目录。指定 `--docker-image zhixun-harness:1.0.4-h0` 可测试容器入口。
+
+如需检查账号可用模型，在宿主当前会话安全设置 `PYTRIO_API_KEY` 后运行 `python runtime/contest/pytrio_preflight.py`。默认只查询模型列表。`--generate` 会增加一次短生成调用。正式评测使用赛事表单中的密钥，镜像内通过官方 SDK 的 `Round.model()` 发起宿主 RPC。
+
+第三方组件和许可说明见 `THIRD_PARTY.md`。公开实验记录见 [SwanLab RSI-Test](https://swanlab.cn/@jensenshaw09-gif/RSI-Test)。
