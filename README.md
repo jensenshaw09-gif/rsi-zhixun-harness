@@ -18,17 +18,19 @@
 在源码目录用 PowerShell 运行：
 
 ```powershell
-.\runtime\contest\build.ps1 -SdkArchive $sdk -OfficialBaselines $baselines -OutputTar .\harness.tar
-docker run --rm --network none --read-only zhixun-harness:1.0.4-h0 python3 /app/harness.py describe
+.\runtime\contest\build.ps1 -SdkArchive $sdk -OfficialBaselines $baselines -OutputTar .\harness-v2.tar
+docker run --rm --network none --read-only zhixun-harness:1.0.4-h0-v2 python3 /app/harness.py describe
 ```
 
 赛事宿主分别运行 `python3 /app/harness.py describe`、`train` 或 `predict`。`train` 消费 `start` 与 RPC 响应帧，`predict` 读取逐条样本并立即输出。协议输出走 stdout，运行诊断走 stderr。
 
-训练数据用于梯度更新，验证数据用于诊断和选择。A 在类别覆盖满足保护门时可尝试受限续训。B/C 的历史实体门依赖工况或数据来源分组，当前官方投影只承诺 `id`、`inputs`、`answer`，迁移入口在分组证据缺失时保留父检查点。预测支持 A、B、C。模型返回的受限动作、公开指标以及最终采用需要按镜像逻辑逐轮核对。
+训练数据用于梯度更新，验证数据用于诊断和选择。A 使用 Macro-F1 和逐类 F1，B 使用 RMSE 和 MAE，C 使用 RMSE 和正误差 P95。候选通过本地冻结门后，平台返回的主指标也须满足相同的提升门槛。B/C 的实体覆盖只使用宿主公开验证行明确提供的 `meta.bearing` 或 `meta.source_subset` 与 `meta.unit`。当前 SDK 投影只承诺 `id`、`inputs`、`answer`，分组不足时保留父检查点。预测支持 A、B、C。
 
 ## 验证与凭证
 
-离线模拟宿主可使用 `runtime/contest/smoke_test.py --help`。运行时提供 SDK 原包、官方基线源码目录和含合法公开投影与初始检查点的测试目录。指定 `--docker-image zhixun-harness:1.0.4-h0` 可测试容器入口。
+离线模拟宿主可使用 `runtime/contest/smoke_test.py --help`。运行时提供 SDK 原包、官方基线源码目录和含合法公开投影与初始检查点的测试目录。指定 `--docker-image zhixun-harness:1.0.4-h0-v2` 可测试修订容器入口。
+
+候选回执的 RMSE 阈值可在装有 NumPy 和 psutil 的本地环境下验证。PowerShell 中设置 `$env:PYTHONPATH = (Resolve-Path .\src).Path`，运行 `python -B .\runtime\contest\test_candidate_selection.py`。
 
 如需检查账号可用模型，在宿主当前会话安全设置 `PYTRIO_API_KEY` 后运行 `python runtime/contest/pytrio_preflight.py`。默认只查询模型列表。`--generate` 会增加一次短生成调用。正式评测使用赛事表单中的密钥，镜像内通过官方 SDK 的 `Round.model()` 发起宿主 RPC。
 

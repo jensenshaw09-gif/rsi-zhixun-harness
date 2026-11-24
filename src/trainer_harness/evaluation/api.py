@@ -39,6 +39,39 @@ def _valid_policy(config):
         return False
 
 
+def primary_metric_valid(task_id, value):
+    if not _number(value) or value < 0:
+        return False
+    if task_id == "A":
+        return value <= 1
+    return task_id in ("B", "C")
+
+
+def primary_gain_met(task_id, parent, candidate):
+    """Use the same frozen primary threshold for local and host measurements."""
+    if not primary_metric_valid(task_id, parent) or not primary_metric_valid(task_id, candidate):
+        return False
+    before, after = Decimal(str(parent)), Decimal(str(candidate))
+    if task_id == "A":
+        return after - before >= Decimal("0.002")
+    return (before - after) / max(before, Decimal("1e-12")) >= Decimal("0.005")
+
+
+def regression_metrics(task_id, predictions, answers):
+    """Calculate the frozen public-validation metrics for a regression task."""
+    import numpy as np
+
+    errors = np.asarray(predictions, dtype=np.float64) - np.asarray(answers, dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        metrics = {"rmse": float(np.sqrt(np.mean(errors ** 2))), "mae": float(np.mean(np.abs(errors)))}
+        if task_id == "C":
+            metrics.update(overestimate_rate=float(np.mean(errors > 0)),
+                           positive_error_p95=float(np.quantile(np.maximum(errors, 0), .95, method="linear")))
+    if not all(_number(value) for value in metrics.values()):
+        raise ValueError("nonfinite computed metric")
+    return metrics
+
+
 def gate(task_id, parent, candidate, context, config):
     """Fail closed on a changed policy or unbound/incomplete metric bundles."""
     policy_hash = _POLICY_HASH
@@ -82,10 +115,10 @@ def gate(task_id, parent, candidate, context, config):
         result["primary_reason"] = "insufficient_evidence"
         return result
     if task_id == "A":
-        sufficient_gain = Decimal(str(cm["macro_f1"])) - Decimal(str(pm["macro_f1"])) >= Decimal("0.002")
+        sufficient_gain = primary_gain_met(task_id, pm["macro_f1"], cm["macro_f1"])
         protection = all(Decimal(str(pm["class_f1"][k])) - Decimal(str(cm["class_f1"][k])) <= Decimal("0.02") for k in CLASSES)
     else:
-        sufficient_gain = (Decimal(str(pm["rmse"])) - Decimal(str(cm["rmse"]))) / max(Decimal(str(pm["rmse"])), Decimal("1e-12")) >= Decimal("0.005")
+        sufficient_gain = primary_gain_met(task_id, pm["rmse"], cm["rmse"])
         if task_id == "B":
             protection = (Decimal(str(cm["mae"])) - Decimal(str(pm["mae"]))) / max(Decimal(str(pm["mae"])), Decimal("1e-12")) <= Decimal("0.01")
         else:
@@ -102,9 +135,6 @@ def gate(task_id, parent, candidate, context, config):
 def evaluate(task_id, dataset_manifest, prediction_manifest):
     """Validate complete ordered prediction evidence and calculate metrics independently."""
     from pathlib import Path
-    from collections import Counter
-    import numpy as np
-
     result = {"schema_version": 1, "task_id": task_id, "selection_sha256": None, "prediction_sha256": None,
               "checkpoint_sha256": None, "rows": 0, "entity_count": 0,
               "label_status": "unavailable", "units": None,
@@ -177,12 +207,7 @@ def evaluate(task_id, dataset_manifest, prediction_manifest):
             metrics = {"macro_f1": sum(f1.values()) / len(CLASSES), "accuracy": sum(confusion[i][i] for i in range(len(CLASSES))) / len(truth),
                        "class_f1": f1, "confusion": confusion}
         else:
-            errors = np.asarray(values, dtype=np.float64) - np.asarray(truth, dtype=np.float64)
-            metrics = {"rmse": float(np.sqrt(np.mean(errors ** 2))), "mae": float(np.mean(np.abs(errors)))}
-            if task_id == "C":
-                metrics.update(overestimate_rate=float(np.mean(errors > 0)), positive_error_p95=float(np.quantile(np.maximum(errors, 0), .95, method="linear")))
-            if not all(_number(value) for value in metrics.values()):
-                raise ValueError("nonfinite computed metric")
+            metrics = regression_metrics(task_id, values, truth)
             support = {"rows": len(data), "entities": len(entities)}
         result.update(rows=len(data), entity_count=len(entities), label_status="available", metrics=metrics,
                       support=support, status="ok")

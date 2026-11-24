@@ -1,6 +1,7 @@
 """Offline SDK smoke with public rows, original checkpoints and a simulated host."""
 
 import argparse
+import base64
 from collections import Counter
 import hashlib
 import json
@@ -37,31 +38,35 @@ def round_start(*args):
     return result
 round_module.Round.start = round_start
 
-train_candidate = submission._train_candidate
-def record_training(*args):
-    result = train_candidate(*args)
-    print('SMOKE_TRAIN_STATUS=' + (result['status'] if result else 'not_started'), file=sys.stderr)
-    return result
-submission._train_candidate = record_training
 raise SystemExit(cli.main(['harness.py', command]))
 """
 
 
-def _rows(path, output, task, per_group):
+def _rows(path, output, task, per_group, *, include_groups=False):
     groups = Counter()
     first = None
+    group_count = 2 if include_groups else 1
     with path.open(encoding="utf-8") as source, output.open("w", encoding="utf-8") as target:
         for line in source:
             row = json.loads(line)
-            key = row["answer"] if task == "A" else "regression"
+            projected = {name: row[name] for name in ("id", "inputs", "answer")}
+            key = "all"
+            if include_groups:
+                fields = ("bearing",) if task == "B" else ("source_subset", "unit")
+                projected["meta"] = {field: row["meta"][field] for field in fields}
+                key = tuple(projected["meta"].values())
+            if key not in groups and len(groups) == group_count:
+                continue
             if per_group is not None and groups[key] == per_group:
                 continue
-            projected = {name: row[name] for name in ("id", "inputs", "answer")}
             target.write(json.dumps(projected, ensure_ascii=False) + "\n")
             first = first or projected
             groups[key] += 1
-            if per_group is not None and sum(groups.values()) == per_group * (6 if task == "A" else 1):
+            if per_group is not None and sum(groups.values()) == per_group * group_count:
                 break
+    assert first is not None
+    if include_groups:
+        assert len(groups) == group_count and all(count == per_group for count in groups.values())
     return first
 
 
@@ -86,9 +91,9 @@ def _process(command, baselines, work, parent, env, image, projections=()):
                             encoding="utf-8", env=env)
 
 
-def _prediction(baselines, work, root, env, task, expected, row, image):
+def _prediction(baselines, work, root, env, task, expected, row, image, artifact_id):
     context = {"protocol": "contest.predict-context.v1", "dataset_key": task, "task": expected,
-               "artifact_id": "fixture-parent", "artifact": {"checkpoint_paths": ["checkpoint.npz"]}}
+               "artifact_id": artifact_id, "artifact": {"checkpoint_paths": ["checkpoint.npz"]}}
     predict_env = dict(env, CONTEST_PREDICTION_CONTEXT=json.dumps(context),
                        CONTEST_ARTIFACT_PATH=str(root / "checkpoint.npz"))
     with _process("predict", baselines, work, root, predict_env, image) as proc:
@@ -116,21 +121,23 @@ def _prediction(baselines, work, root, env, task, expected, row, image):
             thread.join(timeout=5)
 
 
-def _round(host_type, baselines, work, root, env, task, expected, training, validation, image):
+def _round(host_type, baselines, work, root, env, task, expected, training, validation, image,
+           *, round_index, parent_id, history, grouped=False):
     checkpoint = root / "checkpoint.npz"
     digest = "sha256:" + hashlib.sha256(checkpoint.read_bytes()).hexdigest()
     artifact = {"checkpoint_paths": [checkpoint.name], "code_paths": [],
                 "predict_argv": ["python3", "/app/harness.py", "predict"]}
+    metric = "macro_f1" if task == "A" else "rmse"
     start = {"type": "start", "protocol": "contest.harness.workspace.v2", "run_id": "fixture",
              "prompt": "offline smoke host prompt", "prompt_version": "industrial-workspace-flexible-v3",
-             "dataset_key": task, "round_index": 1, "max_output_tokens": 256,
+             "dataset_key": task, "round_index": round_index, "max_output_tokens": 256,
              "model_name": "offline-fixture", "wall_seconds": 90,
              "parent_checkpoint_sha256": digest, "artifacts": [],
-             "parent_artifact": {"artifact_id": "fixture-parent", "artifact": artifact,
+             "parent_artifact": {"artifact_id": parent_id, "artifact": artifact,
                                  "files": [{"path": checkpoint.name, "sha256": digest,
                                             "size_bytes": checkpoint.stat().st_size}]},
              "resource_limits": {"artifact_upload_protocol": "chunked-v1"},
-             "task_contract": {"task": expected, "metric": "macro_f1" if task == "A" else "rmse",
+             "task_contract": {"task": expected, "metric": metric,
                                "metric_direction": "higher" if task == "A" else "lower",
                                "public_projection": {"train_path": "/data/train.jsonl" if image else str(training),
                                                      "validation_path": "/data/validation.jsonl" if image else str(validation)}}}
@@ -138,56 +145,108 @@ def _round(host_type, baselines, work, root, env, task, expected, training, vali
                 "batch_size": 64 if task != "C" else 128, "hypothesis": "Offline training fixture",
                 "expected_evidence": "Compare official public projections"}
     replies = []
+    upload_manifests = []
+    uploaded_files = {}
+    candidate_requests = []
+    candidate_id = f"fixture-{task}-candidate-{round_index}"
+
     def model(messages, options):
         assert messages[0]["content"].count(start["prompt"]) == 1
         assert options["max_tokens"] == 256
-        call_id = f"fixture-call-{len(replies) + 1}"
+        call_id = f"fixture-{task}-{round_index}-call-{len(replies) + 1}"
         answer = proposal if not replies else {"selection": "candidate"}
         replies.append(call_id)
         return {"request_id": call_id, "choices": [{"message": {"content": json.dumps(answer)}}]}
 
     class ScoredHost(host_type):
-        """Use the official packet host with a fixture-only measurement reply."""
+        """Record contestant uploads while the official test host handles acknowledgements."""
+
         def _serve(self, process):
+            reader = process.stdout
             writer = process.stdin
+
+            class RecordingReader:
+                def readline(self):
+                    text = reader.readline()
+                    if text:
+                        frame = json.loads(text)
+                        if frame["type"] == "upload_begin_request":
+                            upload_manifests.append({item["path"]: item for item in frame["files"]})
+                        if frame["type"] == "upload_chunk_request":
+                            key = (frame["upload_id"], frame["path"])
+                            data = uploaded_files.setdefault(key, bytearray())
+                            assert frame["offset"] == len(data)
+                            data.extend(base64.b64decode(frame["data_base64"], validate=True))
+                        if frame["type"] == "candidate_request":
+                            candidate_requests.append(frame)
+                    return text
 
             class ScoredWriter:
                 def write(self, text):
                     frame = json.loads(text)
                     if frame.get("type") == "candidate_response":
-                        frame["summary"] = {"metrics": {"macro_f1": 0.7256}}
+                        frame["artifact_id"] = candidate_id
+                        # The fixture scoring service deliberately passes the primary metric threshold.
+                        frame["summary"] = {"metrics": {metric: 0.7256 if task == "A" else 0.0}}
                         text = json.dumps(frame) + "\n"
                     return writer.write(text)
 
                 def __getattr__(self, name):
                     return getattr(writer, name)
 
+            process.stdout = RecordingReader()
             process.stdin = ScoredWriter()
             try:
                 super()._serve(process)
             finally:
+                process.stdout = reader
                 process.stdin = writer
 
-    host = ScoredHost(start, model, history=[{"id": "fixture-history"}])
+    host = ScoredHost(start, model, history=history)
     with _process("train", baselines, work, root, env, image, (training, validation)) as proc:
         thread = host.serve(proc)
         try:
-            assert proc.wait(timeout=100) == 0, proc.stderr.read()
+            exit_code = proc.wait(timeout=100)
             diagnostics = proc.stderr.read()
             thread.join(timeout=5)
             assert not thread.is_alive()
-            assert not host.failure, host.failure
-            assert host.record["history_ids"] == ["fixture-history"]
+            assert exit_code == 0 and not host.failure, (host.failure, diagnostics)
+            assert host.record["history_ids"] == [record["id"] for record in history]
             assert host.record["model_call_ids"] == replies
-            assert len(replies) == (2 if task == "A" else 1)
-            assert host.record["selected_artifact_id"] == ("model-test-1" if task == "A" else "fixture-parent")
-            if not image:
-                assert ("SMOKE_TRAIN_STATUS=completed" in diagnostics) == (task == "A"), diagnostics
-            return host.record["reason"]
         finally:
             if proc.poll() is None:
                 proc.kill()
                 thread.join(timeout=5)
+
+    selected = host.record["selected_artifact_id"]
+    reason = host.record["reason"]
+    assert selected in (parent_id, candidate_id)
+    if task == "A" and round_index == 1:
+        assert selected == candidate_id and len(replies) == 2, reason
+    if task != "A" and not grouped:
+        assert selected == parent_id and len(replies) == 1 and not candidate_requests, reason
+        assert "覆盖证据" in reason, reason
+    else:
+        assert candidate_requests or "公开验证保护门" in reason, (reason, diagnostics)
+
+    if candidate_requests:
+        assert len(candidate_requests) == len(upload_manifests) == 1
+        request = candidate_requests[0]
+        assert request["parent_artifact_id"] == parent_id and request["parent_checkpoint_sha256"] == digest
+        assert request["artifact"] == artifact
+        name = checkpoint.name
+        manifest = upload_manifests[0][name]
+        content = uploaded_files[(request["upload_id"], name)]
+        assert len(content) == manifest["size_bytes"]
+        assert hashlib.sha256(content).hexdigest() == manifest["sha256"].removeprefix("sha256:")
+        assert content != checkpoint.read_bytes()
+        if selected == candidate_id:
+            root = work / candidate_id
+            root.mkdir()
+            (root / name).write_bytes(content)
+    else:
+        assert selected == parent_id
+    return host.record, root
 
 
 def main():
@@ -230,9 +289,20 @@ def main():
             _rows(root / "public" / "train.jsonl", training, task, per_group)
             example = _rows(root / "public" / "validation.jsonl", validation, task, per_group)
             expected = "classification" if task == "A" else "regression"
-            _prediction(baselines, work, root, env, task, expected, example, args.docker_image)
-            result = _round(Host, baselines, work, root, env, task, expected, training, validation, args.docker_image)
-            print(f"{task}: two prediction results delivered before EOF, round acknowledged, {result}")
+            parent_id = f"fixture-{task}-baseline"
+            _prediction(baselines, work, root, env, task, expected, example, args.docker_image, parent_id)
+            first, parent = _round(Host, baselines, work, root, env, task, expected, training, validation,
+                                   args.docker_image, round_index=1, parent_id=parent_id, history=[])
+            print(f"{task} round 1: streamed prediction and acknowledged {first['selected_artifact_id']}: {first['reason']}")
+            if task != "A":
+                validation = work / f"{task}-grouped-validation.jsonl"
+                _rows(root / "public" / "validation.jsonl", validation, task, 32, include_groups=True)
+            second, selected = _round(Host, baselines, work, parent, env, task, expected, training, validation,
+                                      args.docker_image, round_index=2, parent_id=first["selected_artifact_id"],
+                                      history=[dict(first, id=f"fixture-{task}-history-1")], grouped=task != "A")
+            _prediction(baselines, work, selected, env, task, expected, example, args.docker_image,
+                        second["selected_artifact_id"])
+            print(f"{task} round 2: acknowledged {second['selected_artifact_id']} and streamed selected prediction: {second['reason']}")
 
 
 if __name__ == "__main__":

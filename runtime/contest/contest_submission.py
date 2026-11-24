@@ -15,7 +15,9 @@ import time
 
 import numpy as np
 
-from trainer_harness.evaluation.api import CLASSES, POLICY, gate
+from trainer_harness.evaluation.api import (
+    CLASSES, POLICY, gate, primary_gain_met, primary_metric_valid, regression_metrics,
+)
 from trainer_harness.executor.api import execute_under_host_limits
 from trainer_harness.executor.checkpoint import BASELINES, inspect, sha256
 from trainer_harness.executor.predict_worker import validate_payload
@@ -27,6 +29,8 @@ TASKS = ("classification", "regression")
 CONTRACTS = {"A": ("classification", "macro_f1", "higher"),
              "B": ("regression", "rmse", "lower"),
              "C": ("regression", "rmse", "lower")}
+REGRESSION_UNITS = {"B": "minutes", "C": "cycles"}
+ENTITY_FIELDS = {"B": ("bearing",), "C": ("source_subset", "unit")}
 PREDICT_ARGV = ("python3", "/app/harness.py", "predict")
 BASELINE_ROOT = Path("/opt/official-baselines")
 WORKSPACE = Path("/workspace")
@@ -80,9 +84,23 @@ def _parent(rnd):
     return parent, identity
 
 
-def _projection(rows, path, task):
+def _public_entity(row, fields):
+    meta = row.get("meta")
+    if not isinstance(meta, dict):
+        return None
+    values = tuple(meta.get(field) for field in fields)
+    if any(type(value) not in (str, int) or not str(value).strip() for value in values):
+        return None
+    return tuple(str(value).strip() for value in values)
+
+
+def _projection(rows, path, dataset, *, validation=False):
+    task = CONTRACTS[dataset][0]
+    fields = ENTITY_FIELDS.get(dataset) if validation else None
     seen = set()
     support = Counter()
+    entities = set()
+    complete_entities = fields is not None
     byte_count = 0
     with path.open("xb") as stream:
         for row in rows:
@@ -96,13 +114,21 @@ def _projection(rows, path, task):
                 support[answer] += 1
             elif type(answer) not in (int, float) or not math.isfinite(answer) or answer < 0:
                 raise ValueError("invalid public regression target")
+            if complete_entities:
+                entity = _public_entity(row, fields)
+                if entity is None:
+                    complete_entities = False
+                else:
+                    entities.add(entity)
             seen.add(identity)
             line = (_encode({"id": identity, "inputs": row["inputs"], "answer": answer}) + "\n").encode()
             byte_count += len(line)
             if byte_count > MAX_PROJECTION_BYTES:
                 raise ValueError("public projection exceeds the frozen baseline file limit")
             stream.write(line)
-    return {"path": str(path), "sha256": sha256(path), "rows": len(seen)}, seen, dict(support)
+    manifest = {"path": str(path), "sha256": sha256(path), "rows": len(seen),
+                "entity_count": len(entities) if complete_entities else None}
+    return manifest, seen, dict(support)
 
 
 def _classification_evidence(dataset, checkpoint, selection):
@@ -130,6 +156,33 @@ def _classification_evidence(dataset, checkpoint, selection):
             "status": "ok", "label_status": "available", "units": "class", "entity_count": None,
             "support": support, "metrics": {"macro_f1": sum(class_f1.values()) / len(CLASSES),
                                              "class_f1": class_f1}}
+
+
+def _regression_evidence(dataset, checkpoint, selection):
+    model = _baseline(dataset)[0].load(checkpoint)
+    answers, predictions = [], []
+    digest = hashlib.sha256()
+    with Path(selection["path"]).open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            outputs = _model_payload(dataset, model, row["inputs"])["outputs"]
+            predictions.append(outputs["value"])
+            answers.append(row["answer"])
+            digest.update((_encode({"id": row["id"], "outputs": outputs}) + "\n").encode())
+    if not answers or len(answers) != selection["rows"]:
+        raise ValueError("public validation row count mismatch")
+    entities = selection.get("entity_count")
+    return {"checkpoint_sha256": sha256(checkpoint), "prediction_sha256": digest.hexdigest(),
+            "selection_sha256": selection["sha256"], "rows": selection["rows"], "task_id": dataset,
+            "status": "ok", "label_status": "available", "units": REGRESSION_UNITS[dataset],
+            "entity_count": entities, "support": {"rows": len(answers), "entities": entities},
+            "metrics": regression_metrics(dataset, predictions, answers)}
+
+
+def _public_evidence(dataset, checkpoint, selection):
+    if CONTRACTS[dataset][0] == "classification":
+        return _classification_evidence(dataset, checkpoint, selection)
+    return _regression_evidence(dataset, checkpoint, selection)
 
 
 def _model(rnd, instruction, context):
@@ -176,8 +229,13 @@ def _consider_candidate(rnd, root, timestamp, parent, identity, training, select
                        hypothesis=action["hypothesis"], configuration=configuration)
 
     candidate = Path(trained["checkpoint_path"])
-    parent_evidence = _classification_evidence(rnd.dataset_key, parent, selection)
-    candidate_evidence = _classification_evidence(rnd.dataset_key, candidate, selection)
+    try:
+        parent_evidence = _public_evidence(rnd.dataset_key, parent, selection)
+        candidate_evidence = _public_evidence(rnd.dataset_key, candidate, selection)
+    except (OSError, ValueError, OverflowError) as error:
+        print("public validation failed:", type(error).__name__, file=sys.stderr)
+        return _finish(rnd, current, "公开验证证据无法核验，保留父模型。",
+                       hypothesis=action["hypothesis"], configuration=configuration)
     decision = gate(rnd.dataset_key, parent_evidence, candidate_evidence, {
         "artifact_valid": True, "data_legal": True, "selection_legal": True, "budget_ok": True,
     }, POLICY)
@@ -193,7 +251,7 @@ def _consider_candidate(rnd, root, timestamp, parent, identity, training, select
     platform_metrics = summary.get("metrics", {}) if isinstance(summary, dict) else {}
     metric_name = CONTRACTS[rnd.dataset_key][1]
     primary = platform_metrics.get(metric_name) if isinstance(platform_metrics, dict) else None
-    if type(primary) not in (int, float) or not math.isfinite(primary) or not 0 <= primary <= 1:
+    if not primary_metric_valid(rnd.dataset_key, primary):
         return _finish(rnd, current, "候选已提交测量，回执未提供可用于比较的主指标。",
                        hypothesis=action["hypothesis"], configuration=configuration)
 
@@ -206,7 +264,8 @@ def _consider_candidate(rnd, root, timestamp, parent, identity, training, select
         choice = json.loads(reply.text)
     except ValueError:
         choice = None
-    adopt = choice == {"selection": "candidate"} and primary - parent_evidence["metrics"]["macro_f1"] >= 0.002
+    adopt = choice == {"selection": "candidate"} and primary_gain_met(
+        rnd.dataset_key, parent_evidence["metrics"][metric_name], primary)
     if not adopt:
         return _finish(rnd, current, "最终模型回执或平台公开主指标未满足候选采用条件。",
                        hypothesis=action["hypothesis"], configuration=configuration)
@@ -224,16 +283,22 @@ def train(rnd):
     history = rnd.history()
     with tempfile.TemporaryDirectory(prefix="contest-round-", dir=WORKSPACE) as directory:
         root = Path(directory)
-        training, train_ids, train_support = _projection(rnd.data.training_rows(), root / "train.jsonl", task)
-        selection, selection_ids, selection_support = _projection(rnd.data.validation_rows(), root / "validation.jsonl", task)
+        training, train_ids, train_support = _projection(rnd.data.training_rows(), root / "train.jsonl", rnd.dataset_key)
+        selection, selection_ids, selection_support = _projection(
+            rnd.data.validation_rows(), root / "validation.jsonl", rnd.dataset_key, validation=True)
         if not train_ids.isdisjoint(selection_ids):
             raise ValueError("official train and validation IDs overlap")
-        # The official projection does not expose group identity. Do not infer it from IDs.
-        coverage = task == "classification" and all(selection_support.get(label, 0) >= 5 for label in CLASSES)
+        # Only the host's explicit public metadata can establish regression coverage.
+        if task == "classification":
+            coverage = all(selection_support.get(label, 0) >= POLICY["minimum_class_support"] for label in CLASSES)
+        else:
+            coverage = (selection["rows"] >= POLICY["minimum_rows"] and selection["entity_count"] is not None
+                        and selection["entity_count"] >= POLICY["minimum_devices"])
         context = {"task_id": rnd.dataset_key, "task": task, "primary_metric": metric, "round": rnd.round_index,
                    "parent_epochs": identity["epochs"], "parent_steps": identity["steps"],
                    "released_train_rows": training["rows"], "public_validation_rows": selection["rows"],
                    "training_class_support": train_support, "validation_class_support": selection_support,
+                   "validation_entity_count": selection["entity_count"],
                    "protection_coverage_available": coverage,
                    "history_count": len(history), "recent_history_ids": [item["id"] for item in history[-5:]]}
         reply = _model(rnd, SYSTEM + " Keep when training rows are empty or protection coverage is unavailable.", context)
