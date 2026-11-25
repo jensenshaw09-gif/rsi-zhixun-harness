@@ -658,7 +658,11 @@ def _iteration_round(rnd, root, timestamp, parent, identity, training, selection
     seen = _seen_recipes(attempts, identity["sha256"], training["sha256"], policy,
                          across_releases=planner and required)
     preferred = _preferred_recipe(rnd.dataset_key, attempts, seen)
-    if rnd.dataset_key == "C" and "curriculum" in training:
+    if (planner and rnd.dataset_key == "C" and rnd.round_index == 1
+            and identity["sha256"] == BASELINES["C"] and _remaining_wall(rnd, timestamp) >= 40):
+        # The same-parent stage screen and whole-engine holdout favored this ordinary recipe.
+        preferred = dict(zip(ACTION_FIELDS, (3, 0.3, 128)))
+    elif rnd.dataset_key == "C" and "curriculum" in training:
         low_cost = (1, 0.1, 128)
         initial = identity["sha256"] == BASELINES["C"]
         # Retain the normal 30 second reserve for evidence, upload and finish.
