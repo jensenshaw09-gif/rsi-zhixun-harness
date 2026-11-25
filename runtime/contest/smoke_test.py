@@ -4,7 +4,9 @@ import argparse
 import base64
 from collections import Counter
 import hashlib
+import io
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -19,6 +21,7 @@ PACKS = {"A": "cpu-a-guide-20261110-v1", "B": "cpu-b-rul-20261110-v1", "C": "cpu
 RUNTIME = Path(__file__).resolve().parent
 SOURCE = RUNTIME.parents[1] / "src"
 SDK_HASH = "7afd282d6b5fd889d64d0515a67d169806970e36200689b18d2040026167a4af"
+DIAGNOSTIC_HOST_RMSE = 1_000_000.0
 LAUNCHER = """
 import sys
 from pathlib import Path
@@ -121,8 +124,59 @@ def _prediction(baselines, work, root, env, task, expected, row, image, artifact
             thread.join(timeout=5)
 
 
+def _verify_diagnostic_training(task, parent, files, training, validation, diagnostic, candidate_id):
+    import numpy as np
+
+    report = json.loads(files["training.json"])
+    train_rows = len(training.read_bytes().splitlines())
+    validation_rows = len(validation.read_bytes().splitlines())
+    steps = math.ceil(train_rows / 128)
+    assert report["profile"] == task and report["task"] == "regression"
+    assert report["batch_size"] == 128 and report["seed"] == 42
+    assert report["learning_rate"] == (0.003 if task == "B" else 0.002) * 0.3
+    assert report["train_rows"] == train_rows and report["validation_rows"] == validation_rows
+    assert report["parent_checkpoint_sha256"] == "sha256:" + hashlib.sha256(parent.read_bytes()).hexdigest()
+    assert report["checkpoint_sha256"] == "sha256:" + hashlib.sha256(files["checkpoint.npz"]).hexdigest()
+    assert report["final_steps"] == report["initial_steps"] + steps
+    assert report["final_epochs"] == report["initial_epochs"] + 1
+    assert diagnostic["status"] == "measured"
+    assert diagnostic["training_rows"] == train_rows and diagnostic["validation_rows"] == validation_rows
+    assert diagnostic["validation_entity_count"] == 0
+    assert diagnostic["validation_missing_entity_rows"] == validation_rows
+    for field in ("validation_sha256", "parent_checkpoint_sha256", "candidate_checkpoint_sha256"):
+        report_field = "checkpoint_sha256" if field == "candidate_checkpoint_sha256" else field
+        assert diagnostic[field].removeprefix("sha256:") == report[report_field].removeprefix("sha256:")
+    assert diagnostic["parent_steps"] == report["initial_steps"]
+    assert diagnostic["candidate_steps"] == report["final_steps"]
+    assert diagnostic["candidate_artifact_id"] == candidate_id
+    required = ("rmse", "mae" if task == "B" else "positive_error_p95")
+    for scope in ("parent_public_metrics", "candidate_public_metrics"):
+        assert all(math.isfinite(diagnostic[scope][metric]) and diagnostic[scope][metric] >= 0 for metric in required)
+    assert diagnostic["platform_candidate_metrics"]["rmse"] == DIAGNOSTIC_HOST_RMSE
+    assert DIAGNOSTIC_HOST_RMSE > diagnostic["parent_public_metrics"]["rmse"]
+    if task == "B":
+        assert report["target_unit"] == "minutes"
+    epoch, = files["history.jsonl"].splitlines()
+    history_record = json.loads(epoch)
+    assert history_record["epoch"] == report["final_epochs"]
+    assert history_record["step"] == report["final_steps"]
+    assert math.isfinite(history_record["loss"])
+    with np.load(parent, allow_pickle=False) as before, np.load(io.BytesIO(files["checkpoint.npz"]), allow_pickle=False) as after:
+        original = json.loads(str(before["metadata"]))
+        updated = json.loads(str(after["metadata"]))
+        assert updated["batch_size"] == 128 and updated["seed"] == original["seed"] == 42
+        assert updated["steps"] == original["steps"] + steps == report["final_steps"]
+        assert updated["epochs"] == original["epochs"] + 1 == report["final_epochs"]
+        assert updated.get("target_unit") == original.get("target_unit")
+        assert all(np.array_equal(before[name], after[name]) for name in ("mean", "scale"))
+        for moment in ("adam_first_", "adam_second_"):
+            tensors = [name for name in before.files if name.startswith(moment)]
+            assert len(tensors) == 4 and all(before[name].shape == after[name].shape for name in tensors)
+            assert any(not np.array_equal(before[name], after[name]) for name in tensors)
+
+
 def _round(host_type, baselines, work, root, env, task, expected, training, validation, image,
-           *, round_index, parent_id, history, grouped=False):
+           *, round_index, parent_id, history, grouped=False, diagnostic=False):
     checkpoint = root / "checkpoint.npz"
     digest = "sha256:" + hashlib.sha256(checkpoint.read_bytes()).hexdigest()
     artifact = {"checkpoint_paths": [checkpoint.name], "code_paths": [],
@@ -144,6 +198,8 @@ def _round(host_type, baselines, work, root, env, task, expected, training, vali
     proposal = {"kind": "train", "extra_epochs": 1, "learning_rate_multiplier": 1,
                 "batch_size": 64 if task != "C" else 128, "hypothesis": "Offline training fixture",
                 "expected_evidence": "Compare official public projections"}
+    if diagnostic:
+        proposal.update(learning_rate_multiplier=0.3, batch_size=128)
     replies = []
     upload_manifests = []
     uploaded_files = {}
@@ -186,8 +242,8 @@ def _round(host_type, baselines, work, root, env, task, expected, training, vali
                     frame = json.loads(text)
                     if frame.get("type") == "candidate_response":
                         frame["artifact_id"] = candidate_id
-                        # The fixture scoring service deliberately passes the primary metric threshold.
-                        frame["summary"] = {"metrics": {metric: 0.7256 if task == "A" else 0.0}}
+                        measurement = 0.7256 if task == "A" else DIAGNOSTIC_HOST_RMSE if diagnostic else 0.0
+                        frame["summary"] = {"metrics": {metric: measurement}}
                         text = json.dumps(frame) + "\n"
                     return writer.write(text)
 
@@ -223,30 +279,42 @@ def _round(host_type, baselines, work, root, env, task, expected, training, vali
     assert selected in (parent_id, candidate_id)
     if task == "A" and round_index == 1:
         assert selected == candidate_id and len(replies) == 2, reason
-    if task != "A" and not grouped:
-        assert selected == parent_id and len(replies) == 1 and not candidate_requests, reason
-        assert "覆盖证据" in reason, reason
+    if diagnostic:
+        assert selected == parent_id and len(replies) == 1 and len(candidate_requests) == 1, reason
+    elif task != "A" and not grouped:
+        assert selected == parent_id and len(replies) == 1 and not candidate_requests and not upload_manifests, reason
+        assert host.record["configuration"]["diagnostic"]["status"] == "outside_probe_round", reason
     else:
         assert candidate_requests or "公开验证保护门" in reason, (reason, diagnostics)
+        assert "diagnostic" not in host.record["configuration"]
 
+    measured_candidate = None
     if candidate_requests:
         assert len(candidate_requests) == len(upload_manifests) == 1
         request = candidate_requests[0]
         assert request["parent_artifact_id"] == parent_id and request["parent_checkpoint_sha256"] == digest
         assert request["artifact"] == artifact
-        name = checkpoint.name
-        manifest = upload_manifests[0][name]
-        content = uploaded_files[(request["upload_id"], name)]
-        assert len(content) == manifest["size_bytes"]
-        assert hashlib.sha256(content).hexdigest() == manifest["sha256"].removeprefix("sha256:")
-        assert content != checkpoint.read_bytes()
+        files = {}
+        for name, manifest in upload_manifests[0].items():
+            content = bytes(uploaded_files[(request["upload_id"], name)])
+            assert len(content) == manifest["size_bytes"]
+            assert hashlib.sha256(content).hexdigest() == manifest["sha256"].removeprefix("sha256:")
+            files[name] = content
+        assert files[checkpoint.name] != checkpoint.read_bytes()
+        if diagnostic:
+            assert set(files) == {"checkpoint.npz", "training.json", "history.jsonl"}
+            _verify_diagnostic_training(task, checkpoint, files, training, validation,
+                                        host.record["configuration"]["diagnostic"], candidate_id)
+            measured_candidate = work / candidate_id
+            measured_candidate.mkdir()
+            (measured_candidate / checkpoint.name).write_bytes(files[checkpoint.name])
         if selected == candidate_id:
             root = work / candidate_id
             root.mkdir()
-            (root / name).write_bytes(content)
+            (root / checkpoint.name).write_bytes(files[checkpoint.name])
     else:
         assert selected == parent_id
-    return host.record, root
+    return host.record, root, measured_candidate
 
 
 def main():
@@ -291,18 +359,28 @@ def main():
             expected = "classification" if task == "A" else "regression"
             parent_id = f"fixture-{task}-baseline"
             _prediction(baselines, work, root, env, task, expected, example, args.docker_image, parent_id)
-            first, parent = _round(Host, baselines, work, root, env, task, expected, training, validation,
-                                   args.docker_image, round_index=1, parent_id=parent_id, history=[])
+            first, parent, measured = _round(Host, baselines, work, root, env, task, expected, training, validation,
+                                             args.docker_image, round_index=1, parent_id=parent_id, history=[],
+                                             diagnostic=task != "A")
             print(f"{task} round 1: streamed prediction and acknowledged {first['selected_artifact_id']}: {first['reason']}")
-            if task != "A":
-                validation = work / f"{task}-grouped-validation.jsonl"
-                _rows(root / "public" / "validation.jsonl", validation, task, 32, include_groups=True)
-            second, selected = _round(Host, baselines, work, parent, env, task, expected, training, validation,
-                                      args.docker_image, round_index=2, parent_id=first["selected_artifact_id"],
-                                      history=[dict(first, id=f"fixture-{task}-history-1")], grouped=task != "A")
+            if measured is not None:
+                _prediction(baselines, work, measured, env, task, expected, example, args.docker_image, measured.name)
+            history = [dict(first, id=f"fixture-{task}-history-1")]
+            second, selected, _ = _round(Host, baselines, work, parent, env, task, expected, training, validation,
+                                         args.docker_image, round_index=2, parent_id=first["selected_artifact_id"],
+                                         history=history)
             _prediction(baselines, work, selected, env, task, expected, example, args.docker_image,
                         second["selected_artifact_id"])
             print(f"{task} round 2: acknowledged {second['selected_artifact_id']} and streamed selected prediction: {second['reason']}")
+            if task != "A":
+                validation = work / f"{task}-grouped-validation.jsonl"
+                _rows(root / "public" / "validation.jsonl", validation, task, 32, include_groups=True)
+                third, selected, _ = _round(Host, baselines, work, selected, env, task, expected, training, validation,
+                                            args.docker_image, round_index=3, parent_id=second["selected_artifact_id"],
+                                            history=[*history, dict(second, id=f"fixture-{task}-history-2")], grouped=True)
+                _prediction(baselines, work, selected, env, task, expected, example, args.docker_image,
+                            third["selected_artifact_id"])
+                print(f"{task} round 3: acknowledged {third['selected_artifact_id']} using genuine public groups: {third['reason']}")
 
 
 if __name__ == "__main__":

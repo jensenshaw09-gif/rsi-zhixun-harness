@@ -36,6 +36,9 @@ BASELINE_ROOT = Path("/opt/official-baselines")
 WORKSPACE = Path("/workspace")
 SEED = 42
 MAX_PROJECTION_BYTES = 128 * 1024 * 1024
+DIAGNOSTIC_ACTION = {"extra_epochs": 1, "learning_rate_multiplier": 0.3, "batch_size": 128}
+DIAGNOSTIC_WALL_CAP = 60
+DIAGNOSTIC_UPLOAD_RESERVE = 10
 
 
 def _encode(value):
@@ -100,7 +103,7 @@ def _projection(rows, path, dataset, *, validation=False):
     seen = set()
     support = Counter()
     entities = set()
-    complete_entities = fields is not None
+    missing_entities = 0
     byte_count = 0
     with path.open("xb") as stream:
         for row in rows:
@@ -114,10 +117,10 @@ def _projection(rows, path, dataset, *, validation=False):
                 support[answer] += 1
             elif type(answer) not in (int, float) or not math.isfinite(answer) or answer < 0:
                 raise ValueError("invalid public regression target")
-            if complete_entities:
+            if fields is not None:
                 entity = _public_entity(row, fields)
                 if entity is None:
-                    complete_entities = False
+                    missing_entities += 1
                 else:
                     entities.add(entity)
             seen.add(identity)
@@ -127,7 +130,8 @@ def _projection(rows, path, dataset, *, validation=False):
                 raise ValueError("public projection exceeds the frozen baseline file limit")
             stream.write(line)
     manifest = {"path": str(path), "sha256": sha256(path), "rows": len(seen),
-                "entity_count": len(entities) if complete_entities else None}
+                "entity_count": len(entities) if fields is not None and not missing_entities else None,
+                "known_entities": len(entities), "missing_entity_rows": missing_entities}
     return manifest, seen, dict(support)
 
 
@@ -199,11 +203,14 @@ def _finish(rnd, selection, reason, *, hypothesis="保守续训并保护公开�
                history_ids=list(rnd.history_ids), model_call_ids=list(rnd.call_ids))
 
 
-def _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root):
+def _remaining_wall(rnd, timestamp):
+    limit = rnd.wall_seconds if rnd.wall_seconds is not None else 120
+    return limit - (time.monotonic() - timestamp)
+
+
+def _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root, *, wall_cap=120):
     # Leave room for public validation, candidate upload and round acknowledgement.
-    elapsed = time.monotonic() - timestamp
-    remaining = (rnd.wall_seconds if rnd.wall_seconds is not None else 120) - elapsed
-    wall_seconds = min(120, remaining - 30)
+    wall_seconds = min(wall_cap, _remaining_wall(rnd, timestamp) - 30)
     if wall_seconds < 5:
         return None
     action_id = f"sdk-{rnd.dataset_key}-{rnd.round_index}"
@@ -219,12 +226,61 @@ def _train_candidate(rnd, parent, identity, training, selection, action, timesta
     return execute_under_host_limits(spec, str(root / "industrial"))
 
 
-def _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action):
+def _finish_diagnostic(rnd, settings, status, reason, **kwargs):
+    settings["diagnostic"]["status"] = status
+    return _finish(rnd, rnd.parent.artifact_id, reason, configuration=settings, **kwargs)
+
+
+def _measure_diagnostic(rnd, candidate, trained, parent_evidence, candidate_evidence,
+                        configuration, hypothesis, timestamp):
+    diagnostic = configuration["diagnostic"]
+    diagnostic.update(parent_checkpoint_sha256=parent_evidence["checkpoint_sha256"],
+                      candidate_checkpoint_sha256=candidate_evidence["checkpoint_sha256"],
+                      parent_steps=trained["initial_steps"], candidate_steps=trained["final_steps"],
+                      parent_public_metrics=parent_evidence["metrics"], candidate_public_metrics=candidate_evidence["metrics"])
+    if _remaining_wall(rnd, timestamp) < DIAGNOSTIC_UPLOAD_RESERVE:
+        return _finish_diagnostic(rnd, configuration, "budget_unavailable",
+                                  "已完成本地配对测量，剩余时间不足以提交候选，保留父检查点。",
+                                  hypothesis=hypothesis, change="完成诊断续训和本地配对测量。")
+
+    change = "从父检查点真实续训并提交仅供测量的候选。"
+    diagnostic["status"] = "locally_measured"
+    submitted = rnd.submit_candidate(candidate.parent, hypothesis=hypothesis, change_summary=change,
+                                     configuration=configuration, seed=SEED,
+                                     checkpoint_paths=["checkpoint.npz"], predict_argv=PREDICT_ARGV)
+    summary = submitted.get("summary")
+    metrics = summary.get("metrics") if isinstance(summary, dict) else None
+    metric_names = candidate_evidence["metrics"]
+    diagnostic["candidate_artifact_id"] = submitted["artifact_id"]
+    diagnostic["platform_candidate_metrics"] = {
+        name: value for name, value in metrics.items()
+        if name in metric_names and primary_metric_valid(rnd.dataset_key, value)
+    } if isinstance(metrics, dict) else {}
+    metric_available = "rmse" in diagnostic["platform_candidate_metrics"]
+    status, reason = (
+        ("measured", "诊断候选已收到平台公开 RMSE。实体保护覆盖不足，本轮保留父检查点。")
+        if metric_available else
+        ("host_metric_unavailable", "诊断候选已提交，平台回执缺少有效 RMSE，本轮保留父检查点。")
+    )
+    return _finish_diagnostic(rnd, configuration, status, reason, hypothesis=hypothesis, change=change)
+
+
+def _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action, *, diagnostic=None):
     current = rnd.parent.artifact_id
     configuration = {key: action[key] for key in ("extra_epochs", "learning_rate_multiplier", "batch_size")}
-    trained = _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root)
+    train_limits = {}
+    if diagnostic is not None:
+        configuration["diagnostic"] = diagnostic
+        train_limits["wall_cap"] = DIAGNOSTIC_WALL_CAP
+    trained = _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root, **train_limits)
     if trained is None or trained["status"] != "completed":
         print("industrial outcome:", None if trained is None else trained["error"], file=sys.stderr)
+        if diagnostic is not None:
+            if trained is None or trained["status"] == "budget_exceeded":
+                return _finish_diagnostic(rnd, configuration, "budget_unavailable",
+                                          "诊断续训预算不足，保留父检查点。", hypothesis=action["hypothesis"])
+            return _finish_diagnostic(rnd, configuration, "training_failed",
+                                      "诊断续训或检查点校验失败，保留父检查点。", hypothesis=action["hypothesis"])
         return _finish(rnd, current, "训练时间不足，或训练与检查点校验未通过。",
                        hypothesis=action["hypothesis"], configuration=configuration)
 
@@ -234,8 +290,15 @@ def _consider_candidate(rnd, root, timestamp, parent, identity, training, select
         candidate_evidence = _public_evidence(rnd.dataset_key, candidate, selection)
     except (OSError, ValueError, OverflowError) as error:
         print("public validation failed:", type(error).__name__, file=sys.stderr)
+        if diagnostic is not None:
+            return _finish_diagnostic(rnd, configuration, "public_measurement_failed",
+                                      "诊断续训已完成，公开配对指标无法核验，保留父检查点。",
+                                      hypothesis=action["hypothesis"], change="完成诊断续训。")
         return _finish(rnd, current, "公开验证证据无法核验，保留父模型。",
                        hypothesis=action["hypothesis"], configuration=configuration)
+    if diagnostic is not None:
+        return _measure_diagnostic(rnd, candidate, trained, parent_evidence, candidate_evidence,
+                                   configuration, action["hypothesis"], timestamp)
     decision = gate(rnd.dataset_key, parent_evidence, candidate_evidence, {
         "artifact_valid": True, "data_legal": True, "selection_legal": True, "budget_ok": True,
     }, POLICY)
@@ -273,6 +336,44 @@ def _consider_candidate(rnd, root, timestamp, parent, identity, training, select
                    hypothesis=action["hypothesis"], change=change, configuration=configuration)
 
 
+def _diagnostic_round(rnd, root, timestamp, parent, identity, training, selection, context):
+    settings = {"diagnostic": {"training_rows": training["rows"], "validation_rows": selection["rows"],
+                              "validation_entity_count": selection["known_entities"],
+                              "validation_missing_entity_rows": selection["missing_entity_rows"],
+                              "validation_sha256": selection["sha256"]}}
+    if rnd.round_index != 1:
+        skip = ("outside_probe_round", "诊断续训限首轮，实体保护覆盖不足，本轮保留父检查点。")
+    elif not training["rows"]:
+        skip = ("empty_training", "公开训练集为空，保留父检查点。")
+    elif selection["rows"] < POLICY["minimum_rows"]:
+        skip = ("insufficient_validation", "公开验证不足 30 行，保留父检查点。")
+    elif _remaining_wall(rnd, timestamp) < 35:
+        skip = ("budget_unavailable", "诊断续训预算不足，保留父检查点。")
+    else:
+        skip = None
+
+    context["diagnostic_trial_available"] = skip is None
+    if skip is not None:
+        _model(rnd, SYSTEM + " Only keep is authorized for this round.", dict(context, diagnostic_stop=skip[0]))
+        return _finish_diagnostic(rnd, settings, *skip)
+
+    context["diagnostic_training_action"] = DIAGNOSTIC_ACTION
+    reply = _model(rnd, SYSTEM + " This round permits one diagnostic-only continuation. Choose keep, "
+                   "or choose train with exactly the supplied diagnostic_training_action. A train action "
+                   "means you propose measuring that candidate and choosing the current parent afterward "
+                   "because entity protection coverage is unavailable. The diagnostic cannot activate a candidate.", context)
+    try:
+        action = validate_action(reply.text, rnd.dataset_key)
+    except ValueError:
+        return _finish_diagnostic(rnd, settings, "invalid_model_action", "训练师动作无效，保留父检查点。")
+    if action["kind"] == "keep":
+        return _finish_diagnostic(rnd, settings, "model_kept", "训练师选择保留父检查点。" + action["stop_reason"])
+    if any(action[key] != value for key, value in DIAGNOSTIC_ACTION.items()):
+        return _finish_diagnostic(rnd, settings, "invalid_model_action", "训练师动作超出固定诊断参数，保留父检查点。")
+    return _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action,
+                               diagnostic=settings["diagnostic"])
+
+
 def train(rnd):
     """Read one official round, gate one constrained proposal, and finish once."""
     timestamp = time.monotonic()
@@ -301,6 +402,8 @@ def train(rnd):
                    "validation_entity_count": selection["entity_count"],
                    "protection_coverage_available": coverage,
                    "history_count": len(history), "recent_history_ids": [item["id"] for item in history[-5:]]}
+        if task == "regression" and not coverage:
+            return _diagnostic_round(rnd, root, timestamp, parent, identity, training, selection, context)
         reply = _model(rnd, SYSTEM + " Keep when training rows are empty or protection coverage is unavailable.", context)
         try:
             action = validate_action(reply.text, rnd.dataset_key)
