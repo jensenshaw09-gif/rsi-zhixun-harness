@@ -9,6 +9,7 @@ SYSTEM = (
     'Choose a listed recipe_id or "keep" using the released evidence. Return only JSON with '
     'recipe_id, evidence_refs (a list of supplied IDs), hypothesis and expected_evidence. '
     'A train choice must cite current_release and the previous candidate when provided. '
+    'Keep hypothesis and expected_evidence to one short sentence each. '
     'For keep, explain the reason in hypothesis. Do not invent parameters or evidence.'
 )
 

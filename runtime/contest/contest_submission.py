@@ -623,7 +623,12 @@ def _recipe_choice(rnd, context, recipe, policy, seen, required, attempts):
         "preferred_recipe_id": recipe_id(values, policy), "permitted_recipes": recipes,
         "evidence_refs": evidence_refs,
     })
-    reply = _model(rnd, RECIPE_SYSTEM, context)
+    instruction = RECIPE_SYSTEM
+    if required:
+        instruction += (' A required experiment measures the preferred_recipe_id without committing to adoption. '
+                        'Choose that recipe even if the previous candidate was rejected. '
+                        'Use keep only if a concrete blocker prevents this measurement.')
+    reply = _model(rnd, instruction, context)
     try:
         return parse_choice(reply.text, recipes, evidence_refs)
     except ValueError as exc:
