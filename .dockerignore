@@ -1,0 +1,11 @@
+*
+!src/
+!src/trainer_harness/
+!src/trainer_harness/**
+!runtime/
+!runtime/contest/
+!runtime/contest/Dockerfile
+!runtime/contest/requirements.txt
+!runtime/contest/contest_submission.py
+**/__pycache__/
+**/*.pyc

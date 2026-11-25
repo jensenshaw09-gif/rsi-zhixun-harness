@@ -1,0 +1,431 @@
+{
+  "version": "u0-freeze-v2",
+  "status": "proposed_for_independent_check_not_acceptance",
+  "sources": [
+    {
+      "path": "D:\\比赛资料\\研发重启\\优化升级方案_DSH与评分提升.md",
+      "sha256": "3930c04e3b4958711425762f41befea02ef834f1f257feb92d74fc606ba7b5d8",
+      "status": "present",
+      "source": "冻结方案"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\budget-adjustment-001.json",
+      "sha256": "d428c597f8179cf1c5534ae20ebd71a9e975f5e73ea01c3d99bcdead849adb9a",
+      "status": "historical source; superseded by budget-adjustment-003",
+      "source": "Root时间调整"
+    },
+    {
+      "path": "D:\\比赛资料\\官方资料\\智训引擎赛题规则.pdf",
+      "sha256": "dfe2972ecfeee3845adb917145f9f57477f9ec363b526524cb6a714bf961d3be",
+      "status": "present",
+      "source": "官方PDF第4页"
+    },
+    {
+      "path": "D:\\比赛资料\\官方资料\\智训引擎赛题任务说明.docx",
+      "sha256": "2afd569401af7892d79c66e306a5443f96cd1d15c71283d57b1e5c2682c55a4e",
+      "status": "present",
+      "source": "任务说明"
+    },
+    {
+      "path": "D:\\比赛资料\\官方资料\\智训引擎线上宣讲语音转写稿.md",
+      "sha256": "d68c911a8ddca57b1828e52f2eb633e496a8232739de5667527f43f48fa04298",
+      "status": "present",
+      "source": "宣讲转写"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\artifacts\\wp06-independent\\cloud-v1\\final-report.json",
+      "sha256": "795f93d133f0963c40e32a6aec19c0b1b3ee1fac75bd2c3203b6d77eb2e393e8",
+      "status": "present",
+      "source": "历史独验"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\artifacts\\wp07-independent\\final-report.json",
+      "sha256": "9c597efdeae138c7b1459d9f2f950e2a999e96df45695d35763b618a9695e0f3",
+      "status": "present",
+      "source": "历史独验"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\artifacts\\wp08-independent\\final-report.json",
+      "sha256": "002bd3f6847d895cd49f2fbb0c2a6897cc6d511cfdf03e620eea822f288b8262",
+      "status": "present",
+      "source": "历史独验"
+    },
+    {
+      "path": "C:\\Users\\83683\\AppData\\Local\\Temp\\codex-clipboard-59c7fd32-3644-4d0d-b504-8774108efff7.png",
+      "sha256": null,
+      "status": "absent",
+      "source": "用户较新平台截图原图"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\budget-adjustment-002.json",
+      "sha256": "f707c8f646761fdeb924e7a7111fa3b1ce6ed44751f3982e09449a9b39be62d8",
+      "size": 1393,
+      "source": "Root delegated reallocation",
+      "status": "historical source; superseded by budget-adjustment-003",
+      "version": "DSH-budget-adjustment-002"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\u0-phase-boundaries.txt",
+      "sha256": "ef22a1e358656fcda7c7608c5f418f5fe53e298007a667975e48525ba4e2a45a",
+      "size": 1144,
+      "source": "Root original phase boundaries"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\budget-adjustment-003.json",
+      "sha256": "f978aebc4fe517bd884bc9da140138b4a5365300add003c25c19cf9c25e7aa7a",
+      "size": 1398,
+      "source": "Root latest time allocation; supersedes 001 and 002"
+    },
+    {
+      "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\u0-accepted-identities.json",
+      "sha256": "3662eed0ee284fdc911018b1fb546b0da3e784f185dce58a158b41ee539cb599",
+      "size": 8933,
+      "source": "two independently accepted group identities and receipts"
+    }
+  ],
+  "scoring": {
+    "weights_source": "方案转述用户较新平台截图；原图缺失，不能独立核验，不能归于PDF",
+    "weights": {
+      "平均性能": 15,
+      "最差阶段与恢复": 10,
+      "稳定性": 5,
+      "资源效率": 5,
+      "方法设计": 30,
+      "实验分析": 15,
+      "安全与工业落地": 10,
+      "报告与答辩": 10
+    },
+    "additional": "截图转述最多10加分总封顶100；4B固定加分未证，官方分数不能推断",
+    "official_pdf_p4": "无人干预按时完成、完整记录、不低于静态基线；客观与专家主观评价"
+  },
+  "data_and_evaluation": "E 是已公开数据工程回放。公开数据可能已经被官方初始检查点见过，重新拆分不能把它变成未见数据。\n\nV 必须在筛选前登记实体、时间、来源权限与起始模型可证的未见性，封存访问；最终确认前不向训练师、经验库或候选筛选开放。无法证明未见性时继续做 E 上的冻结开发比较，结论限定为工程与开发效果，不阻断可做工作，也不宣称隐藏流泛化。\n\n权限分三层：T为已发布可训练数据；S为规则允许在当前时点用于诊断/选择的反馈；V仅交独立最终评分器。V标签、逐样本误差及评分中间量在确认期间同样不进入训练师、经验库、采样器或逐轮采用门。正式平台确实允许返回的在线反馈归入S，并按其释放时点使用，不与本地独立V混称。\n\n候选、全部seed、评估脚本、选择标准先冻结，再由评分器对整组确认运行作一次批量评分；分数不得被用于该组后续seed的调参。实体/设备ID与时间区间交叉、初始检查点见数证据、人工或模型曾读取的反馈均写入exposure清单，unknown不标unseen。确认后再修改策略，原V只保留为旧版本结论；新版本需要新的独立数据，否则所有后续V相关发现降为开发结果。\n\n只有合法发布的当前及历史数据能用于摘要、诊断和训练。为了构造漂移实验而重排公开批次，只能标注为预注册的本地受控场景，不能冒充官方隐藏分布。\n\n### 5.3 评估口径\n\n1. 逐任务报告每轮实际采用模型的主指标：A Macro-F1；B/C RMSE，并保留 B MAE、C 高估尾部及 A 分类别结果。不同量纲不直接相加。\n2. 最差阶段按预先固定窗口统计，不只报最后一轮；相同窗口用于所有方法。\n3. 受控场景在实验前声明变化时点与恢复目标。恢复定义为连续两个合法评估窗口回到预定参考容差内，报告首次恢复轮次和成本；未发生退化为 not_applicable，至结束未恢复为 censored，不填零。\n4. 没有真实漂移标注时，只报告警、性能变化与恢复观察；不编造检测真阳性或误报率。\n5. 多种子按 episode 汇总，报告每个种子、均值、范围、失败数；同一 episode 的十轮不是十个独立重复。\n6. 全部候选、失败和 keep 都进入分母。成本包含效果之前和之后的必要工作，不只引用训练器内部 training_seconds。\n\n恢复与最差阶段在U0固定以下计算表，作为本地代理指标，不冒充尚未公布的官方公式：\n\n| 量 | 默认可复算定义 |\n|---|---|\n| 观测窗口 | 一轮一个窗口，不用互相重叠的滚动轮次；各方法在同轮同一合法S_t上评价。固定S重复使用时注明样本复用，不称独立新样本 |\n| 最差值 | A为全十轮最小Macro-F1；B/C为全十轮最大RMSE，同时列出对应轮次与分组支持 |\n| 受控变化点t0 | 受控E场景在运行前声明；自然流无权威变化点时不估造，只标观测异常起点 |\n| 冻结参考 | 同一官方初始checkpoint，在同一S_t计算参考Q_ref(t)，模型/数据身份固定；不得用事后最优模型充当参考 |\n| 退化起点r0 | t0后首个合法窗口：A低于Q_ref超过0.01，或B/C高于Q_ref超过5%；自然流称观测性能异常，不等同真漂移 |\n| 恢复目标 | A距Q_ref差距不超过0.005；B/C高出Q_ref不超过2%；连续两个有足够支持的轮次满足才确认，恢复时刻取第二轮结束 |\n| 支持与可比性 | A六类各至少5条；B/C至少30行、2实体，沿用冻结评估前提。标签未释、支持不足、参考缺失或参考RMSE=0使相对量未定义时记unknown |\n| 轮数与成本 | 从r0开始到恢复确认轮计算经过轮数，成本由r0窗口动作前账本累计到确认结束；逐项列模型、工业和必要评估成本 |\n| 终态 | 有完整足够观测且未退化才not_applicable；已退化且截止仍未恢复为censored；缺足够观测为unknown，三者不互换 |\n\n静态参考预测优先按checkpoint＋S_t内容缓存并实际校验；新增预测也计CPU/wall，不能因未训练就当免费。S_t构成或难度变化与方法错误分列，统计告警只是证据，不直接写成“已证明概念漂移”。同一原始记录应能唯一生成上述数值和终态。\n\n固定逐轮采用门沿用当前实现，不能为候选放宽。U3增强与其冻结D基准只做同父单步探针：先过事实/权限/谱系/预算，再看本步指标与成本作为筛选证据；长期平均、十轮最差和恢复一律标未评估，不能因一轮没有退化就记not_applicable。U3最多筛入一个F，禁止据此直接采用。\n\nU4的F三个planner seed/独立attempt分别与按身份可复用的完整R轨迹比，明确共用确定性参考，N只有seed1时不伪装三seed配对。只有完整确认轨迹才应用下列算法版本晋级AND门；U0在任何新结果前冻结，且它不代表官方计分公式：\n\n1. 数据/谱系/语义/预算全通过；新增未解决的执行失败、费用未知导致依赖不明、漏轮或缺必需记录，均不得晋级。\n2. 三任务分别平均非劣：A F1下降不超过0.002；B/C RMSE相对增加不超过1%。最差窗口分别非劣：A下降不超过0.005，B/C相对增加不超过2%。不让一个任务改善抵消另一任务超限。\n3. 每个预注册可比较恢复场景，恢复不慢超过1轮；基准可恢复而候选未恢复则拒绝。两者not_applicable不声称恢复收益；两者censored不声称相等恢复速度，转报未恢复区间与证据不足。\n4. 至少满足一个收益：A平均F1增加0.002，B或C平均RMSE下降2%，或预先指定的一个主资源减少15%。**性能路线**允许在冻结硬预算内增加资源，但必须公开增益和新增成本，不能称资源占优。**资源路线**的主资源在比较前选定，其他正基准资源增加不得超过10%，且所有硬限满足；金额/设备成本unknown时不得宣称货币或全成本节省。\n5. 成本用完整配对episode总量比较，性能按预注册逐轮等权汇总、跨seed保留每条轨迹；CPU/tokens/wall分别列，不用临时加权综合“成本分”。缺必要指标标不可判，不能按零或默认通过处理。\n\n验收案例写进配置检查：均值提高但最差窗口超限→拒绝；tokens减少20%但wall增加15%→拒绝资源晋级；数值全过但父指标引用错误→拒绝；无退化事件→恢复not_applicable而非0轮。检查这些明确分支即可，不为文档堆砌大量镜像测试。\n\n零分母单独处理：R的LLM tokens为0，F对R只报告新增绝对tokens，不能计算百分比下降或要求F也为0。U4每个学习方案十轮episode默认10次推理，至多再用2次共享储备，绝对上限115,200 tokens/12次；仍受包和全项目余额限制。其他零基准资源在U0设绝对增量限；未设则该维度不可作资源晋级依据。N/D等非零同类基准才可比较tokens降幅。性能路线也必须满足全部绝对资源上限；超限绝不以效果好抵消。",
+  "work_packages": "| 包 | 工作与交付 | 验收后才能进入下一包 | 停止或降级条件 |\n|---|---|---|---|\n| U0 冻结评分、数据、版本与预算 | 读取官方原件/当前平台信息，冻结 R/N/D 和F选择程序、数据清单、DSH 版本、预算与成功门 | 能算清实验数量及最坏费用；证据缺口明确 | 关键权限未知不编造；可继续 E，不能宣告正式通过 |\n| U1 DSH 最小实际接入 | 模型适配、4类受控工具、统一账本、事件映射与连续runner；两轮真实 A 链 | 第一次真实结果被第二次DSH决策引用；训练/预测/采用/ACK及runner版本全齐 | 4小时无链不扩散；失败如实留存，不能仅文档验收 |\n| U2 摘要与任务诊断 | 分层信息、按需读取、支持度与漂移分类 | A/B/C 短窗口中关键信息无丢失，调用成本可追踪 | 压缩漏证据或调用增加无益则撤回该处理 |\n| U3 单项策略与经验增强 | 每次一项改动，最多两项候选；筛入F后作最终镜像封板与运行前网络/资源检查 | 事实/合法性/同父探针；封板代码和配置独验归档；长期与恢复未评，不直接采用 | 连续两次无益、数据不合法或预算不足即停止搜索 |\n| U4 完整比较 | R/N/F各三任务10轮，预冻结F补planner seed2/3，确定性R配对复用；不增加纯D臂 | 逐轮/最差/恢复/成本齐全，工业seed不改，共用参考明确 | 超预算不伪装完整；报告已完成覆盖及缺口 |\n| U5 最终Linux证据与封装 | 汇总U1已验runner、U3封板镜像和U4真实运行；整理未来SDK映射边界 | 实际三任务完整L链、全进程计量、离线日志；官方未接则标provisional | 不在汇总包偷改执行代码；新缺陷回原归属包修复并重新验收归档 |\n| U6 评分证据与材料 | 指标/对照/归因/失败案例、报告与演示脚本、复现入口 | 各评分项能指向原始证据；公开日志另按正式提交授权处理 | 不补造曲线、收益或官方分 |\n| U7 可选4B＋LoRA | 经核验27B轨迹，按任务/时间/实体隔离训练和评估 | 4B在同预算工业闭环中不劣且效率改善 | 主线无收益/数据不足/时间不足时后置，不挤占交付 |\n\n依赖链为U0验收归档→U1（含连续runner）验收归档→U2验收归档→U3（含最终镜像封板）验收归档→U4确认运行及归档→U5证据封装归档→U6材料归档。并行只发生在同一包已划分的独立实现/检查子任务，不提前实施未启动包来绕过归档。\n\nF、代码、依赖、配置、网络与最终镜像在U3结束前冻结并取得独验和归档回执，U4才可使用。U4后只作采用判断；同一镜像的U4运行直接作为U5证据。若执行路径、构建或配置身份再变，回到对应归属包作小版本修复、受影响验证与归档，已有费用保留，然后重新判断所需U4覆盖；不把旧结果倒写成新版本。\n\n默认最多 Root＋2名 Terra＋1名 Sol 同时工作，子 Parent 为零。实现者不得给自己的结果做独立验收；反方审查不替代真实实验。现有原生协作路线继续使用，不为新阶段重建复杂控制器。\n\nRoot只分配、核效果、协调资源与集成交付；Terra拥有明确互不冲突的实现写域；Sol独验读取原始结果而非只看Worker结论。Doctor只处理指定的工具/代码缺陷与写域，修完由独立Checker复核，不自签通过。角色切换和返工都计入同包时间与费用，不新建控制器清零。反方用于质疑方案与结论，不承担产品运行时的额外常驻模型。\n\n方法与论文资料先查D:/WIKI已有来源，赛题要求回查官方原件和较新平台证据；DSH接口查固定版本官方源码。所有代理遵守同一来源等级。大日志与内嵌base64文档先定位段落，只向模型传必要摘要与证据引用，完整原件留盘，避免再次把上下文和工具维护成本扩散。\n\n每个研发工作包完成实现与独验后，用 llm-wiki-bulk-ingest 向 D:/WIKI 归档，再进入依赖它的下一包。归档必须先看具体预览，并复用已有无人值守授权完成例行决策；正式 Claim 保留来源和不确定性。部分成功按 source_id/hash 对账，原失败记录保留；不得为“全绿”重写历史。本文编写不自动启动这套研发和归档。",
+  "deliverables_and_claim_boundaries": "交付：DSH 插件/profile/版本锁、模型适配、工具桥、连续轮次运行器、完整源码与 Linux 镜像、数据/配置/策略清单、原始指标和成本、SwanLab 离线日志、实验对照、反方审查与最终复现说明。\n\n至少有三个完整“读历史→提出可检验假设→实际实验→依据结果决策”的链，不能用重复讲同一结果替代。它们不要求三个候选全部上线，合理 keep 和拒绝错误方案是有效行为；但必须说明整体是否优于规则。\n\n每条链的证据合同：①模型原始输入和实验前输出的假设/动作，含时间、请求hash、来源ID；②Python实际执行operation、父子checkpoint、训练history、预测和固定采用结果；③下一次模型输入真实包含该结果，下一次输出据此作出的建议。缺任一原件只算部分链。人工写的案例解释标为人工整理，不能补成当时模型提出的假设。\n\n优先在既定A/B/C连续轮次各取一条；若未取得跨任务覆盖，准确披露实际覆盖，仍须有三个不同的真实实验反馈链。结果解释合并到已预算的下一轮决策，不为展示额外调用模型；三链不足则该验收未通过，不能伪造或强迫无依据训练凑数量。\n\n离线日志验收同时看RunStore与SwanLab实际SDK产物：每个真实候选的epoch/loss/累计step须能解码并与history逐点对应，实际执行/失败/采用关系可回指同operation。keep没有训练时不制造损失曲线；失败只有实际已有点。实时生命周期、训练结束后导入和后续修复投影分别标记，旧错误记录保留。SDK文件存在、截图或链接存在均不能代替数据核对；修复和重投影费用记入对应包。\n\n分别给出：\n- DSH 接入：已实际通过 / 未通过。\n- 工程闭环：覆盖哪些任务、轮次和镜像。\n- 方法收益：相对谁、相同什么条件、改善或负结果。\n- 泛化：V 可证 / 仅 E 开发观察。\n- 官方平台：已接入实测 / 暂行协议。\n- 费用：实际、估计、unknown 分列。\n\n禁止把日志存在当曲线有效，把回执恢复当漂移恢复，把短窗口当完整十轮，把压缩前后信息不同当纯框架收益，把失败被拦截当已实现策略晋级，把 DSH 品牌或 4B 规模直接当加分。\n\nU3“筛入”只允许花费已分配U4预算，U4完整门通过才允许最终采用。U4未通过或不可判时保留此前已验默认版本，按合法参赛规则选择已验回退方案；交付DSH集成及负结果，不声称已经提分，也不把失败候选强设为默认。\n\n总状态按下表输出，不能用包级passed替代：\n\n| 实际结果 | 可以宣布 | 不可以宣布 |\n|---|---|---|\n| DSH未过U1真实链，或4小时止损 | 升级未完成/资源受阻；已有失败定位与原版本可用 | DSH已接入、升级目标完成；仅原外层成功不能替代 |\n| DSH过U1，但U4缺覆盖/不可判/收益门失败 | DSH集成已验证；完整比较未完成或收益未通过（分别说明） | 已提分、默认应换DSH、用“负结果”掩盖未实际完成的比较 |\n| U1及完整U4收益门、U5证据封装、U6约定材料全部通过 | 本地已声明L/E或V证据级别下的DSH升级主线完成 | 未实测的正式SDK兼容、隐藏分泛化、正式参赛提交完成 |\n\n止损或缩减只改变实际覆盖，不能改写必交定义。正式SDK接入、V泛化、公开SwanLab、平台提交、4B/LoRA各设独立状态；本规划不触发发布或正式提交。后续真正提交前核实时点规则、账号剩余试运行/正式评测次数与所需确认，不能把截图中的次数上限当当前余额，也不反复消耗正式名额作本地调试。",
+  "dsh_chain_contract": "以下是项目桥拟定义的信封，不假冒DSH原生SDK字段；适配器必须把它映射到所选commit真实公开的SDK调用及事件。\n\n共同字段：contract_version、run_id、episode_id、round_id、request_id、operation_id、payload_sha256、payload。消息种类限定为 context、diagnostic_request、action_proposal、execution_result、stop；序号由Python分配，Node不能改身份。结果含 completed/failed/uncertain 状态、原始证据引用和实际/未知资源，不能只返回自然语言“成功”。\n\n顺序：Python发布合法context → DSH通过指定模型adapter请求建议/诊断 → Python验证action_proposal并持久预留预算 → 内层训练及评估 → Python写execution_result并提交/确认 → 下一轮context引用该结果。DSH的assistant完成或Session关闭不等于业务ACK；只有Python的已持久receipt能释放下一批。\n\n模型adapter必须实测支持当前模型的工具调用表达或明确等价的结构化动作映射、完整请求计数、usage回传、超时/取消与错误分类。禁止默认DeepSeek endpoint兜底。发请求前校验provider/model/template身份及允许网络出口；模型不支持的能力返回明确错误，不能伪装工具成功。\n\nU1验收逐项对应两轮的context、服务请求、工具调用、预算记录、真实执行结果与ACK。重复operation只读已有结果；取消本地等待并不证明远端未执行或未计费。框架退出后的未决请求先对账，不直接开新Session重做训练。\n\n### 3.5 连续批次能力与SDK替换\n\n“连续取批”首先指runner循环调用adapter并遵守实际释放/ACK顺序；本地预声明序列仍是受信回放源，不冒称远端动态发布服务。统一runner必须能消费该连续接口，不再写死A/B/C各一批。\n\n| 能力 | 本阶段默认 | 准入与未知处理 |\n|---|---|---|\n| L连续批次 | 本地合法标签已释放的暂行协议 | 当前批次/用途明确，下一父模型等于已确认回执 |\n| batch重发 | 同batch ID＋同内容/决策读取原效果 | 内容冲突拒绝；同一操作不重复训练、提交或扣成第二个候选 |\n| 历史样本重复出现 | 按样本ID＋内容去重并记录释放来源 | 新合法批次可按已声明策略再次使用历史样本；去重不等于永久禁止复训历史 |\n| 显式空new或无新数据 | 当前v1不支持 | 不造样本、不强制训练；清楚停止。新增类型需独立合同版本与无训练分支验收 |\n| ACK不确定 | 有声明query能力时查同一submission | 无查询/幂等保证时停在uncertain，禁止取下一批或猜测成功 |\n| P协议或延迟标签 | 本阶段未验证 | 未另行实现预测封存→权威释标→训练及映射前拒绝，不静默转L |\n| 正式远端SDK | 未配置 | 预留字段、认证、历史语义、查询、时限与计费转换接口；不能用本地receipt代替官方接受 |\n\nU5最少有新进程读取持久状态并继续到后续批次、丢ACK查询不产生重复训练/提交的证据；过程复用已有合法候选，不为故障场景再跑一套训练。正式SDK缺失时交付标签固定为“provisional L连续回放已验”，远端动态/生产准入另列未验证。",
+  "comparison": "| 比较 | 固定内容 | 允许变化 | 能回答什么 |\n|---|---|---|---|\n| N vs D：原外层 27B vs DSH 27B | 模型、规范化消息与工具schema、数据顺序、起点、动作空间、历史/检索/摘要规则、预算上限 | 框架执行与会话实现 | 请求语义可对齐时比较框架；否则仅比较外层实现组合 |\n| D vs D＋单项增强 | 已选外层、模型、数据和预算 | 只改摘要、诊断或经验中的一项 | 增益是否来自该能力 |\n| 最终方案 vs R 已验规则 | 同公开数据、起点与资源上限 | 决策方法 | 自动训练师是否值得用于本题 |\n\n方法ID贯穿清单、配置、预算和报告：R=规则基准，N=原外层27B，D=同动作集合的DSH基础外层，F=U3结束前在E上选定并冻结的待确认DSH候选（可等于D，或D加一项通过短探针筛选的增强）。冻结F不等于晋级或参赛采用。U2的N/D只承担短窗口框架工程比较；U4固定运行R/N/F，不隐含再加第四个D臂。若F与D不同，十轮结果只能说明F这个组合，纯框架结论仍限于U2实际覆盖。\n\nU0直接冻结当前已验的每轮固定续训R，以现有fixed_rule源码和真实配置hash为准，不另造参数或自称它是所有规则中的最优。新“告警才训练”规则筛选后置独立版本，不在本16小时计划里免费增加实验。静态官方初始模型作为额外参照，不能只挑静态这一较弱对手。相同预算指相同上限和信息权限，不强迫低消耗方案把额度用完。\n\n两外层共用由Python生成的规范化Observation和证据视图，同一个摘要版本、同样的检索条件和工具输出上限；对照期间关闭单边自动压缩与额外记忆。分别留存最终发往模型的system/messages/tools/生成参数、请求hash和差异清单，而非只对比上游提示模板。\n\nU2产生的新摘要先同时接给N和D，再比较外层；摘要本身的效果用同一外层的新旧摘要另做单因素验证。若DSH不可消除的角色编排、工具调用表达或上下文处理改变模型输入语义，报告“外层实现组合对比”，不声称纯框架因果收益；所有差异列入处理因素。后续各轮自有结果历史可以随实际行为不同，这是方法演化结果；不得给其中一方额外的未来信息或另一方结果。\n\n完整 episode 的各方法从同一官方起点出发，接收相同发布序列；之后各自沿实际采用的父模型演化。不要强行让每一轮父模型相同，从而消除方法的长期作用。\n\n先用短窗口筛选；正式候选做A/B/C各10轮。最多保留两项增强候选，单项改动、连续两次无益则停止搜索。U4的R/N/F先运行预注册planner seed1，再给预先冻结的F补planner seed2/3；R按下述确定性规则配对复用，不能看确认seed1分数后改选学习方案。N只有单种子、U2只有短窗口时分别标注证据有限。三个种子是项目工程建议，不是官方条款或统计显著性的保证。\n\n这里seed只指训练师生成采样seed。每个独立episode仍从同一官方工业checkpoint出发，工业RNG、Adam和累计epoch/step按原续训语义继承；禁止为凑随机重复改工业seed或重置状态。模型、temperature、top_p、工具与数据顺序保持冻结。服务不支持或不保证seed时如实写三次独立attempt，不称可复现三seed；确定性输出只能支持复现性，不能据相同结果宣称随机稳定或统计显著。\n\n若R的代码、初始模型、数据顺序、工业seed、环境/线程和预算身份一致，且其确定性已有依据，用一次完整真实R轨迹与F三个planner seed配对，明写共用对照，不重复训练R。R的成本是一次实测参考值，不伪造三次独立测量、零费用对照或三倍实际开销；其资源测量不确定性另列。若已证存在实际非确定性且确需重复R，必须先在预算内重新分配或提出新版本，不能恢复已撤销的60次训练额度。",
+  "user_allocation_override": {
+    "native_parents_cap": 3,
+    "controllers_cap": 8,
+    "total_leaf_cap": 8,
+    "helpers_per_session_cap": 8,
+    "rule": "用户最新要求覆盖方案默认零子Parent；只派独立必要任务"
+  },
+  "unverified": "U1-U6待实现、逐包独验和归档；E开发不证明V、正式SDK、泛化或已提分。",
+  "integration_dependencies": [
+    {
+      "owner": "U0-BASELINE",
+      "artifact": {
+        "path": "D:\\比赛资料\\研发重启\\configs\\dsh-upgrade\\baseline.json",
+        "sha256": "9943501987e284b86d57572ce9deb350fe808e907c50293b7bfb4cabea2d5a82",
+        "size": 921069,
+        "source": "U0-BASELINE accepted artifact",
+        "status": "present; group accepted; proposed next runtime"
+      },
+      "receipt": {
+        "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\u0-accepted-identities.json",
+        "sha256": "3662eed0ee284fdc911018b1fb546b0da3e784f185dce58a158b41ee539cb599",
+        "size": 8933,
+        "source": "Root integrated group receipts",
+        "status": "present; group acceptance evidence only"
+      },
+      "fields": [
+        "R",
+        "N",
+        "shared_gate",
+        "historical_plan",
+        "data",
+        "E_V",
+        "industrial_continuity"
+      ],
+      "status": "group accepted; full U0 independent recheck and archive pending"
+    },
+    {
+      "owner": "U0-RUNTIME",
+      "artifact": {
+        "path": "D:\\比赛资料\\研发重启\\configs\\dsh-upgrade\\runtime-lock.json",
+        "sha256": "51d62c490c598f5b131660f36e336968e6baccac8d5c7df6fcb503e2c74a7a21",
+        "size": 7285,
+        "source": "U0-RUNTIME accepted artifact",
+        "status": "present; group accepted; installation and execution unverified"
+      },
+      "receipt": {
+        "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\u0-accepted-identities.json",
+        "sha256": "3662eed0ee284fdc911018b1fb546b0da3e784f185dce58a158b41ee539cb599",
+        "size": 8933,
+        "source": "Root integrated group receipts",
+        "status": "present; group acceptance evidence only"
+      },
+      "fields": [
+        "release",
+        "protocol",
+        "cloud",
+        "keeper",
+        "unknowns"
+      ],
+      "status": "group accepted; implementation and runtime verification pending"
+    }
+  ],
+  "selected_identity_bindings": {
+    "fixed_rule": {
+      "path": "D:\\比赛资料\\研发重启\\src\\trainer_harness\\integration\\planner.py",
+      "sha256": "0c2b1cf2547cbf8c5d917a8edbfea6137db5128a0da52a0db9bea8f348563339",
+      "size": 2400,
+      "source": "original source fixed_rule",
+      "status": "selected frozen R identity; actual future execution still requires evidence",
+      "version": "m1-fixed-v1"
+    },
+    "R_configuration": {
+      "path": "D:\\比赛资料\\研发重启\\configs\\inner\\replay\\main.json",
+      "sha256": "0cca178772eaa46bde6ebc6b855b342d78a066065f0b4236ce2e14680837ec28",
+      "size": 12451,
+      "source": "original historical R configuration",
+      "status": "accepted baseline historical reference; historical output directory and run IDs must never be reused for new writes",
+      "version": "replay-v1"
+    },
+    "R_gate": {
+      "path": "D:\\比赛资料\\研发重启\\configs\\inner\\gates\\gate-config.json",
+      "sha256": "6831150b92cca05675d305045ea68361c5e552f98d4adb9524c25d49e2aab8d0",
+      "size": 321,
+      "source": "original shared gate configuration",
+      "status": "selected shared R/N gate by accepted baseline; actual future execution remains unverified",
+      "version": "frozen-gate-v1"
+    },
+    "gate_implementation": {
+      "path": "D:\\比赛资料\\研发重启\\src\\trainer_harness\\evaluation\\api.py",
+      "sha256": "9fce63d375f92e031297f317949f5fee11726783a8087054edacc965f30838cf",
+      "size": 12664,
+      "source": "original evaluation implementation",
+      "status": "current bytes verified; runtime use unverified"
+    },
+    "R_budget_and_order": {
+      "historical_R_config": {
+        "path": "D:\\比赛资料\\研发重启\\configs\\inner\\replay\\main.json",
+        "sha256": "0cca178772eaa46bde6ebc6b855b342d78a066065f0b4236ce2e14680837ec28",
+        "size": 12451,
+        "source": "original historical R configuration",
+        "status": "historical limits; not current effective U0/U4 budget"
+      },
+      "current_budget": "contracts/dsh-upgrade/budget.json v2 supersedes historical budget; historical outputdir and run IDs must not be reused for writes",
+      "order_manifest": {
+        "path": "D:\\比赛资料\\研发\\chat_room\\tasks\\TASK-20261112-918b801e\\branches\\P1\\workspace\\chat_room\\tasks\\TASK-P1\\branches\\BRANCH-be26e42618182b63\\workspace\\dist\\history\\replay-final\\replay-manifest.json",
+        "sha256": "d2be921bb0a9009a48163c48760825d40ac1a9203392cfea288c50bdf198fe09",
+        "size": 496728,
+        "source": "original E replay plan",
+        "status": "proposed E ordering, hash verified; current execution not verified",
+        "version": "released-L-v1"
+      },
+      "data_config": {
+        "path": "D:\\比赛资料\\研发重启\\configs\\inner\\data\\replay.json",
+        "sha256": "61635ea33f64bb21c10f9e12b8d502b8958c518d019ff616bc2f20d4548460df",
+        "size": 459,
+        "source": "original replay configuration",
+        "status": "current bytes verified; proposed data and order"
+      }
+    },
+    "ABC_inputs": {
+      "A": {
+        "train": {
+          "path": "D:\\比赛资料\\训练包及baseline\\cpu-a-guide-20261110-v1\\public\\train.jsonl",
+          "sha256": "c724014feb2c968d144e167f4997d2ad2125df3825abf4306c9c87c8f08de6c0",
+          "size": 601440,
+          "source": "original public training package",
+          "status": "proposed E input; hash verified; exposure and permissions per baseline.json",
+          "version": "A public train"
+        },
+        "validation": {
+          "path": "D:\\比赛资料\\训练包及baseline\\cpu-a-guide-20261110-v1\\public\\validation.jsonl",
+          "sha256": "6be1370388bf67d017f7426a51e149a65baf9bc1186f5f41f6731ce5006ffbee",
+          "size": 1696799,
+          "source": "original public training package",
+          "status": "proposed E input; hash verified; exposure and permissions per baseline.json",
+          "version": "A public validation"
+        },
+        "checkpoint": {
+          "path": "D:\\比赛资料\\训练包及baseline\\cpu-a-guide-20261110-v1\\checkpoint.npz",
+          "sha256": "fd1e08b2aad08b2e9754f9b2dfdc029481c0da7ecdedca0abb0ec6fcc818c757",
+          "size": 132180,
+          "source": "original public training package",
+          "status": "proposed E input; hash verified; exposure and permissions per baseline.json",
+          "version": "A initial checkpoint"
+        }
+      },
+      "B": {
+        "train": {
+          "path": "D:\\比赛资料\\训练包及baseline\\cpu-b-rul-20261110-v1\\public\\train.jsonl",
+          "sha256": "71b2663fffd3d7ef6dca8a7b3feb31c3feb96c57f385335d03041a5fa431054a",
+          "size": 9524699,
+          "source": "original public training package",
+          "status": "proposed E input; hash verified; exposure and permissions per baseline.json",
+          "version": "B public train"
+        },
+        "validation": {
+          "path": "D:\\比赛资料\\训练包及baseline\\cpu-b-rul-20261110-v1\\public\\validation.jsonl",
+          "sha256": "23673a66bc22a166bf2f47b18f9c9d594f7e66a9aad88ddbccbcaea2310d9eb3",
+          "size": 2277162,
+          "source": "original public training package",
+          "status": "proposed E input; hash verified; exposure and permissions per baseline.json",
+          "version": "B public validation"
+        },
+        "checkpoint": {
+          "path": "D:\\比赛资料\\训练包及baseline\\cpu-b-rul-20261110-v1\\checkpoint.npz",
+          "sha256": "c7d819fcee9d25459c583b5ffdb35593d4a47b524ed152d0226bf81a283314b4",
+          "size": 36600,
+          "source": "original public training package",
+          "status": "proposed E input; hash verified; exposure and permissions per baseline.json",
+          "version": "B initial checkpoint"
+        }
+      },
+      "C": {
+        "train": {
+          "path": "D:\\比赛资料\\训练包及baseline\\cpu-c-guide-20261110-v1\\public\\train.jsonl",
+          "sha256": "fcfaeaf1e50a0cc01766dfba5fd34c7369f1fe14bf583111837e847865fac281",
+          "size": 38081620,
+          "source": "original public training package",
+          "status": "proposed E input; hash verified; exposure and permissions per baseline.json",
+          "version": "C public train"
+        },
+        "validation": {
+          "path": "D:\\比赛资料\\训练包及baseline\\cpu-c-guide-20261110-v1\\public\\validation.jsonl",
+          "sha256": "0cc747f9998c5d7ee1e4eac6aec0db9f5ed4d2de149a1b1cbe689cce6b6aaca7",
+          "size": 7771735,
+          "source": "original public training package",
+          "status": "proposed E input; hash verified; exposure and permissions per baseline.json",
+          "version": "C public validation"
+        },
+        "checkpoint": {
+          "path": "D:\\比赛资料\\训练包及baseline\\cpu-c-guide-20261110-v1\\checkpoint.npz",
+          "sha256": "98ec6e30e38aee56ca15b7d624a8f412226d46fe97b170667a567601c700bc4e",
+          "size": 28848,
+          "source": "original public training package",
+          "status": "proposed E input; hash verified; exposure and permissions per baseline.json",
+          "version": "C initial checkpoint"
+        }
+      }
+    },
+    "DSH": {
+      "selected_tag": "dsh-v0.2.2-rc.2",
+      "commit": "ddac96760b6edf8fa0fe17cbdcf0b512f4c12b2c",
+      "version": "0.2.2rc2",
+      "source_node_requirement": ">=24.9.0",
+      "host_node_recorded": "v24.22.1",
+      "source_pnpm": "11.28.5",
+      "provenance": {
+        "path": "D:\\比赛资料\\研发重启\\configs\\dsh-upgrade\\runtime-lock.json",
+        "sha256": "51d62c490c598f5b131660f36e336968e6baccac8d5c7df6fcb503e2c74a7a21",
+        "size": 7285,
+        "source": "U0-RUNTIME accepted artifact",
+        "status": "present; group accepted; installation and execution unverified"
+      },
+      "upstream_package_url": "https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/ddac96760b6edf8fa0fe17cbdcf0b512f4c12b2c/package.json",
+      "wheels": [
+        {
+          "name": "deepseek_harness_sdk-0.2.2rc2-py3-none-any.whl",
+          "size": 24513,
+          "sha256": "ad14f1b1fccb29f7d97e5a7e0ee9dbb96d8af11292308bba66bf19a623d31899",
+          "url": "https://files.pythonhosted.org/packages/b0/d5/819b94ecdb652217170a423280e09630cf4dde5e21e40fa1173e27cc98bf/deepseek_harness_sdk-0.2.2rc2-py3-none-any.whl"
+        },
+        {
+          "name": "deepseek_harness_runtime_bin-0.2.2rc2-py3-none-manylinux_2_28_x86_64.whl",
+          "size": 97364370,
+          "sha256": "3c8f15a7a92b12857032995ec5dbcc105f192c36218e9b6bb2c5b54b4ee7db17",
+          "url": "https://files.pythonhosted.org/packages/95/37/ba779ea8e90daa84f9f1ea9982521e9e1f6d99223857efc6f9cf739b4b85/deepseek_harness_runtime_bin-0.2.2rc2-py3-none-manylinux_2_28_x86_64.whl"
+        },
+        {
+          "name": "deepseek_harness_runtime_bin-0.2.2rc2-py3-none-win_amd64.whl",
+          "size": 86959936,
+          "sha256": "a791af95a97be205a73354c6819e95b5fe2ff40a57ef8a78d53c188ee33e9aea",
+          "url": "https://files.pythonhosted.org/packages/4e/87/cc1080f32f3835637d93d265ff94d2b24a1ec6b96780894a7e7eeb0a0b5a/deepseek_harness_runtime_bin-0.2.2rc2-py3-none-win_amd64.whl"
+        }
+      ],
+      "wheel_hash_status": "metadata only; downloaded bytes and wheel-to-commit provenance unverified",
+      "transitive_lock": null,
+      "lock_status": "unknown; U1 resolve, download and hash exact dependencies before installation",
+      "bundled_node": null,
+      "profile_plugin_adapter": "stdiosdk-minimal and Colab bonsai2-heretic-27b are selected design identities; implementation, versioned implementation hashes and enforcement unverified, required for U1 acceptance",
+      "execution": "U0 design identity freeze, not implementation or acceptance",
+      "method_id": "dsh-bounded-v1",
+      "sdk": "official Python SDK 0.2.2rc2",
+      "target_profile": "stdiosdk-minimal",
+      "adapter_target": "Colab trusted gateway bonsai2-heretic-27b",
+      "tools": [
+        "read released round summary",
+        "read authorized diagnostics by evidence ID",
+        "propose legal keep or training action",
+        "read completed operation result"
+      ],
+      "disabled_capabilities": "arbitrary shell/files, default DeepSeek network, runtime plugin installation, subagents and automatic compaction"
+    },
+    "exposure": {
+      "source": {
+        "path": "D:\\比赛资料\\研发重启\\configs\\dsh-upgrade\\baseline.json",
+        "sha256": "9943501987e284b86d57572ce9deb350fe808e907c50293b7bfb4cabea2d5a82",
+        "size": 921069,
+        "source": "U0-BASELINE accepted artifact",
+        "status": "present; group accepted; proposed next runtime"
+      },
+      "status": "E public development replay; initial checkpoint exposure recorded by baseline, unprovable unseen remains unknown; synthetic order not event time",
+      "permissions": "T released training only; S permitted released feedback; V sealed independent final scorer only",
+      "V": "absent; independent unseen evidence unknown"
+    },
+    "blocking": "Current U0 cannot exit until contract independently checked, all three groups bound and verified and Wiki archive receipt obtained. U1 implementation, bundled Node and transitive dependency lock are not U0 exit prerequisites; they block their assigned U1 operations or U3 seal as specified below."
+  },
+  "supersedes_candidate": {
+    "path": "D:\\比赛资料\\研发重启\\chat_room\\tasks\\TASK-20261113-d4d14f25\\branches\\P2\\workspace\\chat_room\\tasks\\TASK-P2\\branches\\BRANCH-e8a2bcaf77f66b6b\\workspace\\contracts\\dsh-upgrade\\acceptance.json",
+    "sha256": "09084a79de7a09711e07b3ac07b1505496924581b08e57ab105e73f424e64da3",
+    "size": 39595
+  },
+  "identity_binding_policy": "Both accepted artifacts and the integrated receipt file must exist and match the exact SHA-256 and size below at review and before reliance; missing or changed bytes invalidate reliance until revalidated. The two group receipts are independent evidence only, not overall U0 acceptance.",
+  "accepted_receipts": [
+    {
+      "owner": "U0-BASELINE",
+      "artifact": {
+        "path": "D:\\比赛资料\\研发重启\\configs\\dsh-upgrade\\baseline.json",
+        "sha256": "9943501987e284b86d57572ce9deb350fe808e907c50293b7bfb4cabea2d5a82",
+        "size": 921069
+      },
+      "integrated_receipt_file": {
+        "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\u0-accepted-identities.json",
+        "sha256": "3662eed0ee284fdc911018b1fb546b0da3e784f185dce58a158b41ee539cb599",
+        "size": 8933
+      },
+      "acceptance_hash": "a910d8dc5e206d9bdec2b2e79ff861ede429d84185a5531e77c4e419526bad9a",
+      "completion_receipt_hash": "983329fd95412f5c4df78d54b8d050f2697aaef80951a938c3284c53b34ba422",
+      "independent_report_ref": {
+        "path": "D:\\比赛资料\\研发重启\\chat_room\\tasks\\TASK-20261113-d4d14f25\\branches\\P1\\workspace\\chat_room\\tasks\\TASK-P1\\child-reports\\RUN-2e7918fcad53.json",
+        "sha256": "502b60a2eabc628deb392df747cbd33f5a98aa64fefa1e397d6112d2f246006a",
+        "size": 8792
+      },
+      "root_merge_receipt_hash": "a73105043cb0fd8250b2002e5a5e5a0c6708d12a409df10814c107de8a3ef1e9"
+    },
+    {
+      "owner": "U0-RUNTIME",
+      "artifact": {
+        "path": "D:\\比赛资料\\研发重启\\configs\\dsh-upgrade\\runtime-lock.json",
+        "sha256": "51d62c490c598f5b131660f36e336968e6baccac8d5c7df6fcb503e2c74a7a21",
+        "size": 7285
+      },
+      "integrated_receipt_file": {
+        "path": "D:\\比赛资料\\研发重启\\management\\dsh-upgrade\\u0-accepted-identities.json",
+        "sha256": "3662eed0ee284fdc911018b1fb546b0da3e784f185dce58a158b41ee539cb599",
+        "size": 8933
+      },
+      "acceptance_hash": "94656427a457e3364f3011a9bcddf1e9c8d23b960b6d46fb063324ec179b6ff6",
+      "completion_receipt_hash": "6a436004b06ae57e54fab8e65da1ca722e8b22b54a970b3c96ddde0df29accf0",
+      "independent_report_ref": {
+        "path": "D:\\比赛资料\\研发重启\\chat_room\\tasks\\TASK-20261113-d4d14f25\\branches\\P3\\workspace\\chat_room\\tasks\\TASK-P3\\child-reports\\RUN-871ee2d5a2b4.json",
+        "sha256": "8a8407f5994b5cc7130af922947a87a88eeed77e1084c73e7fa26f2f7f881851",
+        "size": 9701
+      },
+      "root_merge_receipt_hash": "8b1e22093bbb41a521010b598faae98554ab485734f1e08ac01d569b77c6f494"
+    }
+  ],
+  "phase_and_unknown_gates": {
+    "U0": "Freeze R/N/D design and F selection procedure, data, versions, budget and acceptance. Independently verify this contract and exact two accepted artifact/receipt bindings, then Root verifies three groups and Wiki archive receipt; currently archive absent, U1 forbidden until U0 exit. Missing/changed bound bytes block reliance and require revalidation.",
+    "U1_before_install": "Resolve exact direct and transitive dependencies, download and verify artifact hashes before installing; wheel hashes here are metadata claims and provenance/source relation is unknown. Unknown bundled Node and platform compatibility must be checked as relevant before use; failure blocks affected installation/use, not U1 entry.",
+    "U1_acceptance": "Implement and verify stdiosdk-minimal profile, four-tool allowlist, prohibited capabilities, Colab model adapter, event mapping, ledger and runner. Test two real A rounds; second cites first real execution, evaluation, adoption and durable ACK. SDK mappings, model tool support, usage, keeper exclusive ownership and atomic accounting remain unknown; reconcile effects before use. Failure blocks U1 acceptance and U2, not entry to U1.",
+    "U3_before_U4": "Freeze and independently check/archive F, all code, configuration, exact dependencies, network and final image; Docker daemon/cgroup/image/network feasibility unknown until actually verified. Missing proof blocks seal and U4.",
+    "official_and_data": "V absent and independently unseen unknown; formal PyTrio identity/template/tokenizer/network and production SDK unverified, blocking corresponding official claims or use only. E remains public development replay. Model bytes and provider-internal costs unknown; no fabricated official score or 4B bonus.",
+    "measurement": "Feasibility, tail costs and capacity are unknown unless supported by actual evidence; insufficient budget or required measurement blocks affected action/claim, not silently zero."
+  },
+  "historical_continuity": "R=m1-fixed-v1: one epoch, learning rate multiplier 0.3, A/B batch 128, C batch 256. Inherit industrial seed 42, initial checkpoint, Adam, normalization, accumulated epoch/step and actual adopted parent. Current budget overrides historical limits; never reuse historical outputdir or run IDs for writes. Baseline contains nine inputs, shared gate and 10-round plan."
+}
