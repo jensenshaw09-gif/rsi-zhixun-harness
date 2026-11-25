@@ -18,6 +18,7 @@ import numpy as np
 from trainer_harness.evaluation.api import (
     CLASSES, POLICY, gate, primary_gain_met, primary_metric_valid, regression_metrics,
 )
+from trainer_harness.evaluation.public_regression import PUBLIC_REGRESSION_MIN_ROWS, public_regression_gate
 from trainer_harness.executor.api import execute_under_host_limits
 from trainer_harness.executor.checkpoint import BASELINES, inspect, sha256
 from trainer_harness.executor.predict_worker import validate_payload
@@ -36,6 +37,17 @@ BASELINE_ROOT = Path("/opt/official-baselines")
 WORKSPACE = Path("/workspace")
 SEED = 42
 MAX_PROJECTION_BYTES = 128 * 1024 * 1024
+MINIMUM_ATTEMPTS = 3
+MAXIMUM_ATTEMPTS = 10
+ITERATION_STATE_FILE = "contest-iterations.json"
+ITERATION_WALL_CAP = 60
+ITERATION_UPLOAD_RESERVE = 10
+ACTION_FIELDS = ("extra_epochs", "learning_rate_multiplier", "batch_size")
+ALTERNATE_RECIPES = {
+    "A": ((1, 0.3, 128), (3, 0.3, 128), (1, 1, 64), (1, 0.1, 128)),
+    "B": ((1, 0.1, 128), (1, 0.3, 64), (3, 0.1, 128)),
+    "C": ((1, 0.3, 256), (1, 0.1, 128), (1, 0.1, 256)),
+}
 
 
 def _encode(value):
@@ -100,7 +112,7 @@ def _projection(rows, path, dataset, *, validation=False):
     seen = set()
     support = Counter()
     entities = set()
-    complete_entities = fields is not None
+    missing_entities = 0
     byte_count = 0
     with path.open("xb") as stream:
         for row in rows:
@@ -114,10 +126,10 @@ def _projection(rows, path, dataset, *, validation=False):
                 support[answer] += 1
             elif type(answer) not in (int, float) or not math.isfinite(answer) or answer < 0:
                 raise ValueError("invalid public regression target")
-            if complete_entities:
+            if fields is not None:
                 entity = _public_entity(row, fields)
                 if entity is None:
-                    complete_entities = False
+                    missing_entities += 1
                 else:
                     entities.add(entity)
             seen.add(identity)
@@ -127,7 +139,8 @@ def _projection(rows, path, dataset, *, validation=False):
                 raise ValueError("public projection exceeds the frozen baseline file limit")
             stream.write(line)
     manifest = {"path": str(path), "sha256": sha256(path), "rows": len(seen),
-                "entity_count": len(entities) if complete_entities else None}
+                "entity_count": len(entities) if fields is not None and not missing_entities else None,
+                "known_entities": len(entities), "missing_entity_rows": missing_entities}
     return manifest, seen, dict(support)
 
 
@@ -155,6 +168,7 @@ def _classification_evidence(dataset, checkpoint, selection):
             "selection_sha256": selection["sha256"], "rows": selection["rows"], "task_id": dataset,
             "status": "ok", "label_status": "available", "units": "class", "entity_count": None,
             "support": support, "metrics": {"macro_f1": sum(class_f1.values()) / len(CLASSES),
+                                             "accuracy": sum(true_positive.values()) / selection["rows"],
                                              "class_f1": class_f1}}
 
 
@@ -172,11 +186,19 @@ def _regression_evidence(dataset, checkpoint, selection):
     if not answers or len(answers) != selection["rows"]:
         raise ValueError("public validation row count mismatch")
     entities = selection.get("entity_count")
-    return {"checkpoint_sha256": sha256(checkpoint), "prediction_sha256": digest.hexdigest(),
-            "selection_sha256": selection["sha256"], "rows": selection["rows"], "task_id": dataset,
-            "status": "ok", "label_status": "available", "units": REGRESSION_UNITS[dataset],
-            "entity_count": entities, "support": {"rows": len(answers), "entities": entities},
-            "metrics": regression_metrics(dataset, predictions, answers)}
+    evidence = {"checkpoint_sha256": sha256(checkpoint), "prediction_sha256": digest.hexdigest(),
+                "selection_sha256": selection["sha256"], "rows": selection["rows"], "task_id": dataset,
+                "status": "ok", "label_status": "available", "units": REGRESSION_UNITS[dataset],
+                "entity_count": entities, "support": {"rows": len(answers), "entities": entities},
+                "metrics": regression_metrics(dataset, predictions, answers)}
+    if entities is None and len(answers) >= POLICY["minimum_rows"]:
+        # The read order is identical for both checkpoints. Row IDs are not used to form panels.
+        evidence["panels"] = [
+            {"rows": len(answers[offset::2]),
+             "metrics": regression_metrics(dataset, predictions[offset::2], answers[offset::2])}
+            for offset in (0, 1)
+        ]
+    return evidence
 
 
 def _public_evidence(dataset, checkpoint, selection):
@@ -199,11 +221,14 @@ def _finish(rnd, selection, reason, *, hypothesis="保守续训并保护公开�
                history_ids=list(rnd.history_ids), model_call_ids=list(rnd.call_ids))
 
 
-def _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root):
+def _remaining_wall(rnd, timestamp):
+    limit = rnd.wall_seconds if rnd.wall_seconds is not None else 120
+    return limit - (time.monotonic() - timestamp)
+
+
+def _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root, *, wall_cap=120):
     # Leave room for public validation, candidate upload and round acknowledgement.
-    elapsed = time.monotonic() - timestamp
-    remaining = (rnd.wall_seconds if rnd.wall_seconds is not None else 120) - elapsed
-    wall_seconds = min(120, remaining - 30)
+    wall_seconds = min(wall_cap, _remaining_wall(rnd, timestamp) - 30)
     if wall_seconds < 5:
         return None
     action_id = f"sdk-{rnd.dataset_key}-{rnd.round_index}"
@@ -219,12 +244,158 @@ def _train_candidate(rnd, parent, identity, training, selection, action, timesta
     return execute_under_host_limits(spec, str(root / "industrial"))
 
 
-def _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action):
+def _iteration_progress(rnd, root):
+    path = rnd.state_workspace(root / "iteration-state") / ITERATION_STATE_FILE
+    expected = {"schema": 1, "dataset_key": rnd.dataset_key, "run_id": rnd.frame["run_id"]}
+    if not path.exists():
+        if rnd.round_index != 1:
+            raise ValueError("prior experiment state missing")
+        return path, dict(expected, experiments=[])
+    if path.stat().st_size > 64 * 1024:
+        raise ValueError("experiment state too large")
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or any(state.get(key) != value for key, value in expected.items()):
+        raise ValueError("experiment state belongs to a different run or task")
+    records = state.get("experiments")
+    if not isinstance(records, list) or len(records) > MAXIMUM_ATTEMPTS:
+        raise ValueError("invalid experiment state count")
+    previous_round = 0
+    candidate_ids = set()
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("invalid experiment state entry")
+        index = record.get("round")
+        candidate = record.get("candidate_id")
+        if (type(index) is not int or not previous_round < index < rnd.round_index
+                or not isinstance(candidate, str) or not candidate or candidate in candidate_ids
+                or not primary_metric_valid(rnd.dataset_key, record.get("host_primary_metric"))):
+            raise ValueError("invalid experiment state identity or measurement")
+        previous_round = index
+        candidate_ids.add(candidate)
+    _encode(state)
+    return path, state
+
+
+def _seen_recipes(attempts, parent_sha, train_sha):
+    return {tuple(record["action"][key] for key in ACTION_FIELDS) for record in attempts
+            if record.get("parent_sha256") == parent_sha and record.get("train_sha256") == train_sha}
+
+
+def _preferred_recipe(dataset, attempts, seen):
+    # Retain the low-rate recipe when the host supplies new training rows or a new parent.
+    # A gives its first two measured releases one pass before increasing the exposure.
+    epochs = 3 if dataset == "A" and len(attempts) >= 2 else 1
+    for recipe in ((epochs, 0.3, 128), *ALTERNATE_RECIPES[dataset]):
+        if recipe not in seen:
+            return dict(zip(ACTION_FIELDS, recipe))
+    return None
+
+
+def _save_iterations(rnd, path, state):
+    path.write_text(_encode(state) + "\n", encoding="utf-8")
+    rnd.save_state(path.parent)
+
+
+def _finish_iteration(rnd, progress, status, reason, *, action=None, selection=None,
+                      experiment=None, change="保留当前检查点。"):
+    path, state, report = progress
+    if experiment is not None:
+        state["experiments"].append(experiment)
+    if experiment is not None or not path.exists():
+        _save_iterations(rnd, path, state)
+    report.update(status=status, completed_attempts=len(state["experiments"]))
+    configuration = {key: action[key] for key in ACTION_FIELDS} if action is not None else {}
+    configuration["iteration"] = report
+    kwargs = {"hypothesis": action["hypothesis"]} if action is not None else {}
+    return _finish(rnd, selection or rnd.parent.artifact_id, reason, change=change,
+                   configuration=configuration, **kwargs)
+
+
+def _host_primary(rnd, submitted):
+    metric_name = CONTRACTS[rnd.dataset_key][1]
+    summary = submitted.get("summary")
+    metrics = summary.get("metrics") if isinstance(summary, dict) else None
+    primary = metrics.get(metric_name) if isinstance(metrics, dict) else None
+    return primary if primary_metric_valid(rnd.dataset_key, primary) else None
+
+
+def _model_adopts(rnd, decision, parent_evidence, candidate_evidence, primary):
+    metric_name = CONTRACTS[rnd.dataset_key][1]
+    context = {"gate": decision["primary_reason"], "parent_public_metrics": parent_evidence["metrics"],
+               "candidate_public_metrics": candidate_evidence["metrics"],
+               "platform_candidate_metric": {metric_name: primary}}
+    if decision.get("mode") == "public_rows":
+        context["paired_public_panels"] = {"parent": parent_evidence["panels"], "candidate": candidate_evidence["panels"]}
+    reply = _model(rnd, 'Choose "keep" or "candidate". Return exactly {"selection":"keep"} or '
+                         '{"selection":"candidate"}. Adopt only if public validation supports it.', context)
+    try:
+        choice = json.loads(reply.text)
+    except ValueError:
+        return False
+    return choice == {"selection": "candidate"} and primary_gain_met(
+        rnd.dataset_key, parent_evidence["metrics"][metric_name], primary)
+
+
+def _measure_iteration(rnd, candidate, trained, parent_evidence, candidate_evidence,
+                       action, training, progress, decision, timestamp):
+    _, state, report = progress
+    record = {"round": rnd.round_index, "parent_sha256": parent_evidence["checkpoint_sha256"],
+              "candidate_sha256": candidate_evidence["checkpoint_sha256"],
+              "train_sha256": training["sha256"], "training_rows": training["rows"],
+              "validation_sha256": parent_evidence["selection_sha256"],
+              "parent_steps": trained["initial_steps"], "candidate_steps": trained["final_steps"],
+              "action": {key: action[key] for key in ACTION_FIELDS},
+              "hypothesis": action["hypothesis"], "expected_evidence": action["expected_evidence"],
+              "parent_metrics": parent_evidence["metrics"], "candidate_metrics": candidate_evidence["metrics"]}
+    if decision.get("mode") == "public_rows" and "panels" in parent_evidence and "panels" in candidate_evidence:
+        record["paired_panels"] = {"parent": parent_evidence["panels"], "candidate": candidate_evidence["panels"]}
+    report.update(candidate=record, gate_reason=decision["primary_reason"], gate_mode=decision.get("mode", "frozen"),
+                  gate_config_sha256=decision["gate_config_sha256"])
+    if _remaining_wall(rnd, timestamp) < ITERATION_UPLOAD_RESERVE:
+        return _finish_iteration(rnd, progress, "budget_unavailable", "已完成本地配对测量，剩余时间不足以提交候选，保留父检查点。",
+                                 action=action, change="完成真实续训和本地配对测量。")
+    change = "从已核验父检查点续训并提交候选测量。"
+    report["status"] = "locally_measured"
+    submitted = rnd.submit_candidate(candidate.parent, hypothesis=action["hypothesis"], change_summary=change,
+                                     configuration=dict(record["action"], iteration=report), seed=SEED,
+                                     checkpoint_paths=["checkpoint.npz"], predict_argv=PREDICT_ARGV)
+    candidate_id = submitted["artifact_id"]
+    if any(item["candidate_id"] == candidate_id for item in state["experiments"]):
+        raise ValueError("candidate receipt already counted")
+    primary = _host_primary(rnd, submitted)
+    record.update(candidate_id=candidate_id, host_primary_metric=primary)
+    if primary is None:
+        return _finish_iteration(rnd, progress, "host_metric_unavailable", "已提交真实候选，平台回执缺少有效主指标，保留父检查点。",
+                                 action=action, change=change)
+
+    metric_name = CONTRACTS[rnd.dataset_key][1]
+    adopt = False
+    if decision["decision"] != "adopt_candidate":
+        reason = "平台已测量真实候选，原保护门要求保留父检查点。" + decision["primary_reason"]
+    elif not primary_gain_met(rnd.dataset_key, parent_evidence["metrics"][metric_name], primary):
+        reason = "平台已测量真实候选，公开主指标增益未达原门槛，保留父检查点。"
+    else:
+        adopt = _model_adopts(rnd, decision, parent_evidence, candidate_evidence, primary)
+        reason = ("平台测量和原保护门满足采用条件，模型回复选择候选。" if adopt else
+                  "平台已测量真实候选，模型回复未选择候选，保留父检查点。")
+    selected = candidate_id if adopt else rnd.parent.artifact_id
+    record["selected_artifact_id"] = selected
+    return _finish_iteration(rnd, progress, "measured", reason, action=action, selection=selected,
+                             experiment=record, change=change)
+
+
+def _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action, *, progress=None):
     current = rnd.parent.artifact_id
-    configuration = {key: action[key] for key in ("extra_epochs", "learning_rate_multiplier", "batch_size")}
-    trained = _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root)
+    configuration = {key: action[key] for key in ACTION_FIELDS}
+    row_fallback = rnd.dataset_key in ENTITY_FIELDS and "entity_count" in selection and selection["entity_count"] is None
+    train_limits = {"wall_cap": ITERATION_WALL_CAP} if progress is not None or row_fallback else {}
+    trained = _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root, **train_limits)
     if trained is None or trained["status"] != "completed":
         print("industrial outcome:", None if trained is None else trained["error"], file=sys.stderr)
+        if progress is not None:
+            if trained is None or trained["status"] == "budget_exceeded":
+                return _finish_iteration(rnd, progress, "budget_unavailable", "本轮续训预算不足，保留父检查点。", action=action)
+            return _finish_iteration(rnd, progress, "training_failed", "续训或检查点校验失败，保留父检查点。", action=action)
         return _finish(rnd, current, "训练时间不足，或训练与检查点校验未通过。",
                        hypothesis=action["hypothesis"], configuration=configuration)
 
@@ -234,43 +405,96 @@ def _consider_candidate(rnd, root, timestamp, parent, identity, training, select
         candidate_evidence = _public_evidence(rnd.dataset_key, candidate, selection)
     except (OSError, ValueError, OverflowError) as error:
         print("public validation failed:", type(error).__name__, file=sys.stderr)
+        if progress is not None:
+            return _finish_iteration(rnd, progress, "public_measurement_failed", "续训已完成，公开配对指标无法核验，保留父检查点。",
+                                     action=action, change="完成真实续训。")
         return _finish(rnd, current, "公开验证证据无法核验，保留父模型。",
                        hypothesis=action["hypothesis"], configuration=configuration)
-    decision = gate(rnd.dataset_key, parent_evidence, candidate_evidence, {
+    checks = {
         "artifact_valid": True, "data_legal": True, "selection_legal": True, "budget_ok": True,
-    }, POLICY)
+    }
+    if row_fallback:
+        decision = public_regression_gate(rnd.dataset_key, parent_evidence, candidate_evidence, checks)
+    else:
+        decision = gate(rnd.dataset_key, parent_evidence, candidate_evidence, checks, POLICY)
+    if progress is not None:
+        return _measure_iteration(rnd, candidate, trained, parent_evidence, candidate_evidence,
+                                  action, training, progress, decision, timestamp)
     if decision["decision"] != "adopt_candidate":
+        if decision.get("mode") == "public_rows":
+            configuration.update(gate_mode="public_rows", gate_reason=decision["primary_reason"],
+                                 gate_config_sha256=decision["gate_config_sha256"])
         return _finish(rnd, current, "公开验证保护门要求保留父模型。" + decision["primary_reason"],
                        hypothesis=action["hypothesis"], configuration=configuration)
 
     change = "从已核验父检查点继续相同 CPU 模型训练，保持 Adam 状态、归一化和随机种子。"
+    if decision.get("mode") == "public_rows":
+        configuration.update(gate_mode="public_rows", gate_config_sha256=decision["gate_config_sha256"])
+        configuration["paired_public_panels"] = {"parent": parent_evidence["panels"], "candidate": candidate_evidence["panels"]}
     submitted = rnd.submit_candidate(candidate.parent, hypothesis=action["hypothesis"],
                                      change_summary=change, configuration=configuration, seed=SEED,
                                      checkpoint_paths=["checkpoint.npz"], predict_argv=PREDICT_ARGV)
-    summary = submitted.get("summary")
-    platform_metrics = summary.get("metrics", {}) if isinstance(summary, dict) else {}
-    metric_name = CONTRACTS[rnd.dataset_key][1]
-    primary = platform_metrics.get(metric_name) if isinstance(platform_metrics, dict) else None
-    if not primary_metric_valid(rnd.dataset_key, primary):
+    primary = _host_primary(rnd, submitted)
+    if primary is None:
         return _finish(rnd, current, "候选已提交测量，回执未提供可用于比较的主指标。",
                        hypothesis=action["hypothesis"], configuration=configuration)
 
-    reply = _model(rnd, 'Choose "keep" or "candidate". Return exactly {"selection":"keep"} or '
-                        '{"selection":"candidate"}. Adopt only if public validation supports it.',
-                   {"gate": decision["primary_reason"], "parent_public_metrics": parent_evidence["metrics"],
-                    "candidate_public_metrics": candidate_evidence["metrics"],
-                    "platform_candidate_metric": {metric_name: primary}})
-    try:
-        choice = json.loads(reply.text)
-    except ValueError:
-        choice = None
-    adopt = choice == {"selection": "candidate"} and primary_gain_met(
-        rnd.dataset_key, parent_evidence["metrics"][metric_name], primary)
-    if not adopt:
+    if not _model_adopts(rnd, decision, parent_evidence, candidate_evidence, primary):
         return _finish(rnd, current, "最终模型回执或平台公开主指标未满足候选采用条件。",
                        hypothesis=action["hypothesis"], configuration=configuration)
     return _finish(rnd, submitted["artifact_id"], "平台公开主指标和本地保护门均满足阈值，模型回复选择候选。",
                    hypothesis=action["hypothesis"], change=change, configuration=configuration)
+
+
+def _iteration_round(rnd, root, timestamp, parent, identity, training, selection, context, progress):
+    _, state, _ = progress
+    attempts = state["experiments"]
+    required = len(attempts) < MINIMUM_ATTEMPTS
+    seen = _seen_recipes(attempts, identity["sha256"], training["sha256"])
+    recipe = _preferred_recipe(rnd.dataset_key, attempts, seen)
+    if not training["rows"]:
+        skip = ("empty_training", "公开训练集为空，保留父检查点。")
+    elif selection["rows"] < POLICY["minimum_rows"]:
+        skip = ("insufficient_validation", "公开验证不足 30 行，保留父检查点。")
+    elif not required and not context["protection_coverage_available"]:
+        skip = ("quota_met", "三次续训测量已完成，公开验证保护覆盖不足，保留父检查点。")
+    elif len(attempts) >= MAXIMUM_ATTEMPTS:
+        skip = ("schedule_complete", "已完成本数据集的续训实验计划，保留当前检查点。")
+    elif _remaining_wall(rnd, timestamp) < 35:
+        skip = ("budget_unavailable", "本轮续训预算不足，保留父检查点。")
+    elif recipe is None:
+        skip = ("recipes_exhausted", "本父检查点与训练投影的推荐配方均已测量，保留父检查点。")
+    else:
+        skip = None
+
+    if skip is not None:
+        _model(rnd, SYSTEM + " Only keep is authorized for this round.", dict(context, iteration_stop=skip[0]))
+        return _finish_iteration(rnd, progress, *skip)
+
+    context["iteration_plan"] = {"number": len(attempts) + 1, "target": MINIMUM_ATTEMPTS,
+                                 "required": required, "preferred_action": recipe,
+                                 "already_measured_on_this_parent_and_release": [dict(zip(ACTION_FIELDS, item))
+                                                                                for item in sorted(seen)]}
+    reply = _model(rnd, SYSTEM + " Prefer iteration_plan.preferred_action. For a required experiment, "
+                   "use exactly that action with a testable hypothesis unless a concrete blocker requires keep. "
+                   "For an optional experiment, you may choose another allowed, unmeasured action or keep. "
+                   "When previous_experiment exists, cite its exact candidate_id in hypothesis or expected_evidence. "
+                   "The same recipe on a new release or a new parent is a new experiment. If protection coverage "
+                   "is unavailable, a measured candidate cannot replace the parent.", context)
+    try:
+        action = validate_action(reply.text, rnd.dataset_key)
+    except ValueError:
+        return _finish_iteration(rnd, progress, "invalid_model_action", "训练师动作无效，保留父检查点。")
+    if action["kind"] == "keep":
+        return _finish_iteration(rnd, progress, "model_kept", "训练师选择保留父检查点。" + action["stop_reason"])
+    if required and any(action[key] != value for key, value in recipe.items()):
+        return _finish_iteration(rnd, progress, "invalid_model_action", "训练师动作超出本次限额参数，保留父检查点。")
+    if tuple(action[key] for key in ACTION_FIELDS) in seen:
+        return _finish_iteration(rnd, progress, "duplicate_experiment", "本配方已在同一父检查点和训练投影测量，保留父检查点。")
+    if attempts and not any(attempts[-1]["candidate_id"] in action[key] for key in ("hypothesis", "expected_evidence")):
+        return _finish_iteration(rnd, progress, "invalid_model_action", "实验提案未引用前次候选，保留父检查点。")
+    return _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action,
+                               progress=progress)
 
 
 def train(rnd):
@@ -288,30 +512,34 @@ def train(rnd):
             rnd.data.validation_rows(), root / "validation.jsonl", rnd.dataset_key, validation=True)
         if not train_ids.isdisjoint(selection_ids):
             raise ValueError("official train and validation IDs overlap")
-        # Only the host's explicit public metadata can establish regression coverage.
+        path, state = _iteration_progress(rnd, root)
+        attempts = state["experiments"]
+        progress = (path, state, {"target_attempts": MINIMUM_ATTEMPTS, "completed_attempts": len(attempts),
+                                  "training_rows": training["rows"], "validation_rows": selection["rows"],
+                                  "validation_entity_count": selection["known_entities"],
+                                  "validation_missing_entity_rows": selection["missing_entity_rows"],
+                                  "validation_sha256": selection["sha256"],
+                                  "previous_candidate_id": attempts[-1]["candidate_id"] if attempts else None})
         if task == "classification":
             coverage = all(selection_support.get(label, 0) >= POLICY["minimum_class_support"] for label in CLASSES)
         else:
-            coverage = (selection["rows"] >= POLICY["minimum_rows"] and selection["entity_count"] is not None
-                        and selection["entity_count"] >= POLICY["minimum_devices"])
+            entities = selection["entity_count"]
+            # Missing entities use independent row-level evidence. A known low entity count remains insufficient.
+            if entities is None:
+                coverage = selection["rows"] >= PUBLIC_REGRESSION_MIN_ROWS
+            else:
+                coverage = selection["rows"] >= POLICY["minimum_rows"] and entities >= POLICY["minimum_devices"]
         context = {"task_id": rnd.dataset_key, "task": task, "primary_metric": metric, "round": rnd.round_index,
                    "parent_epochs": identity["epochs"], "parent_steps": identity["steps"],
                    "released_train_rows": training["rows"], "public_validation_rows": selection["rows"],
                    "training_class_support": train_support, "validation_class_support": selection_support,
                    "validation_entity_count": selection["entity_count"],
                    "protection_coverage_available": coverage,
-                   "history_count": len(history), "recent_history_ids": [item["id"] for item in history[-5:]]}
-        reply = _model(rnd, SYSTEM + " Keep when training rows are empty or protection coverage is unavailable.", context)
-        try:
-            action = validate_action(reply.text, rnd.dataset_key)
-        except ValueError:
-            return _finish(rnd, rnd.parent.artifact_id, "模型回复未通过受限动作校验，保留父模型。")
-        if action["kind"] == "keep":
-            return _finish(rnd, rnd.parent.artifact_id, "模型回复选择保留父模型。" + action["stop_reason"])
-        if not training["rows"] or not coverage:
-            return _finish(rnd, rnd.parent.artifact_id, "公开投影缺少原保护门所需的类别支持或实体覆盖证据。",
-                           hypothesis=action["hypothesis"])
-        return _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action)
+                   "history_count": len(history), "recent_history_ids": [item["id"] for item in history[-5:]],
+                   "previous_experiment": attempts[-1] if attempts else None}
+        if task == "regression" and selection["entity_count"] is None:
+            context["protection_scope"] = "same public validation rows, paired odd/even panels, no entity inference"
+        return _iteration_round(rnd, root, timestamp, parent, identity, training, selection, context, progress)
 
 
 @lru_cache(maxsize=1)
