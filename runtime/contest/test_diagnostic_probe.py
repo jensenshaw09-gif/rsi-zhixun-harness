@@ -349,6 +349,10 @@ class ContinuationIterationTest(unittest.TestCase):
             self.assertEqual([panel["metrics"]["rmse"] for panel in panels[name]], [rmse, rmse])
         context = json.loads(request.model.call_args.args[0][1]["content"])
         self.assertEqual(context["paired_public_panels"], panels)
+        self.assertEqual(context["same_window_checks"], {
+            "public_protections_passed": True, "host_gain_passed": True, "metric": "rmse",
+            "direction": "lower", "parent": 600, "host_candidate": 590, "absolute_improvement": 10,
+        })
 
     def test_previous_candidate_citation_is_required_and_valid_recipe_advances_count(self):
         first = _round()

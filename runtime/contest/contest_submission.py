@@ -452,20 +452,30 @@ def _host_primary(rnd, submitted):
 
 
 def _model_adopts(rnd, decision, parent_evidence, candidate_evidence, primary):
-    metric_name = CONTRACTS[rnd.dataset_key][1]
+    _, metric_name, direction = CONTRACTS[rnd.dataset_key]
+    parent_primary = parent_evidence["metrics"][metric_name]
+    host_passed = primary_gain_met(rnd.dataset_key, parent_primary, primary)
+    improvement = primary - parent_primary if direction == "higher" else parent_primary - primary
     context = {"gate": decision["primary_reason"], "parent_public_metrics": parent_evidence["metrics"],
                "candidate_public_metrics": candidate_evidence["metrics"],
-               "platform_candidate_metric": {metric_name: primary}}
+               "platform_candidate_metric": {metric_name: primary},
+               "same_window_checks": {
+                   "public_protections_passed": decision["decision"] == "adopt_candidate",
+                   "host_gain_passed": host_passed, "metric": metric_name, "direction": direction,
+                   "parent": parent_primary, "host_candidate": primary, "absolute_improvement": improvement,
+               }}
     if decision.get("mode") == "public_rows":
         context["paired_public_panels"] = {"parent": parent_evidence["panels"], "candidate": candidate_evidence["panels"]}
-    reply = _model(rnd, 'Choose "keep" or "candidate". Return exactly {"selection":"keep"} or '
-                         '{"selection":"candidate"}. Adopt only if public validation supports it.', context)
+    reply = _model(rnd, 'Choose the checkpoint with stronger same-window evidence. The host has already '
+                         'checked the primary gain and public protections. When both checks passed, '
+                         'choose "candidate" unless the supplied evidence has a concrete unresolved risk. '
+                         'When either check failed, choose "keep". Return only {"selection":"keep"} '
+                         'or {"selection":"candidate"}.', context)
     try:
         choice = parse_model_json(reply.text)
     except ValueError:
         return False
-    return choice == {"selection": "candidate"} and primary_gain_met(
-        rnd.dataset_key, parent_evidence["metrics"][metric_name], primary)
+    return choice == {"selection": "candidate"} and host_passed
 
 
 def _measure_iteration(rnd, candidate, trained, parent_evidence, candidate_evidence,
