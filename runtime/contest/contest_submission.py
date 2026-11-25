@@ -390,10 +390,13 @@ def _iteration_progress(rnd, root, history):
     return path, state, "mounted"
 
 
-def _seen_recipes(attempts, parent_sha, train_sha, policy="baseline"):
-    return {tuple(record["action"][key] for key in ACTION_FIELDS) for record in attempts
-            if record.get("parent_sha256") == parent_sha and record.get("train_sha256") == train_sha
-            and record.get("training_policy", "baseline") == policy}
+def _seen_recipes(attempts, parent_sha, train_sha, policy="baseline", *, across_releases=False):
+    return {tuple(action[key] for key in ACTION_FIELDS) for record in attempts
+            if (across_releases or (record.get("parent_sha256") == parent_sha
+                                    and record.get("train_sha256") == train_sha
+                                    and record.get("training_policy", "baseline") == policy))
+            and isinstance(action := record.get("action"), dict)
+            and all(type(action.get(key)) in (int, float) for key in ACTION_FIELDS)}
 
 
 def _preferred_recipe(dataset, attempts, seen):
@@ -641,7 +644,9 @@ def _iteration_round(rnd, root, timestamp, parent, identity, training, selection
     required = len(attempts) < MINIMUM_ATTEMPTS
     planner = _enabled("HARN_V9_PLANNER", "1")
     policy = _training_policy(rnd)
-    seen = _seen_recipes(attempts, identity["sha256"], training["sha256"], policy)
+    # Explore distinct recipes during the initial measurement quota, even on new releases.
+    seen = _seen_recipes(attempts, identity["sha256"], training["sha256"], policy,
+                         across_releases=planner and required)
     preferred = _preferred_recipe(rnd.dataset_key, attempts, seen)
     if rnd.dataset_key == "C" and "curriculum" in training:
         low_cost = (1, 0.1, 128)

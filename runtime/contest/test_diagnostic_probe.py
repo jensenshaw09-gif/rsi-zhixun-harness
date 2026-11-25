@@ -168,6 +168,14 @@ class ContinuationIterationTest(unittest.TestCase):
         self.assertTrue(result["state_saved"])
         self.assertIsNone(first.saved_states[0]["run_id"])
 
+        next_release = configure(_round(round_index=2, training_rows=9,
+                                        mounted_state=first.saved_states[0], candidate_id="candidate-two"))
+        submission.train(next_release)
+        self._assert_parent(next_release, "measured", completed=2)
+        plan = json.loads(next_release.model.call_args.args[0][1]["content"])["iteration_plan"]
+        self.assertEqual(plan["preferred_recipe_id"], "baseline-e1-lr0.1-b128")
+        self.assertEqual(plan["evidence_refs"], ["current_release", CANDIDATE_ID])
+
         missing = configure(_round(round_index=2))
         submission.train(missing)
         self.assertEqual(self._assert_parent(missing, "measured", completed=1)["state_source"], "missing")
