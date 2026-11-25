@@ -1,6 +1,7 @@
 """Validate recipe choices against host-supplied experiment and evidence bindings."""
 
 import json
+import re
 
 
 FIELDS = ("extra_epochs", "learning_rate_multiplier", "batch_size")
@@ -21,11 +22,21 @@ def _unique_pairs(pairs):
     return result
 
 
-def parse_choice(text, recipes, evidence_refs):
+def parse_model_json(text):
+    """Read bare JSON or a single Markdown JSON block."""
+    if not isinstance(text, str):
+        raise ValueError("invalid model reply")
+    content = text.strip()
+    fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", content,
+                          flags=re.IGNORECASE | re.DOTALL)
     try:
-        reply = json.loads(text, object_pairs_hook=_unique_pairs)
-    except (TypeError, RecursionError) as exc:
+        return json.loads(fenced[1] if fenced else content, object_pairs_hook=_unique_pairs)
+    except RecursionError as exc:
         raise ValueError("invalid model reply") from exc
+
+
+def parse_choice(text, recipes, evidence_refs):
+    reply = parse_model_json(text)
     if not isinstance(reply, dict) or set(reply) != {
         "recipe_id", "evidence_refs", "hypothesis", "expected_evidence"
     }:

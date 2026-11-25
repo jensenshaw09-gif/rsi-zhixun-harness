@@ -29,7 +29,7 @@ from trainer_harness.executor.public_curriculum import curriculum_training
 from trainer_harness.executor.train import PACKS
 from trainer_harness.planner.adapter import SYSTEM, validate_action
 from trainer_harness.planner.v9_decision import (
-    SYSTEM as RECIPE_SYSTEM, compact_experiment, parse_choice, recipe_id, should_pause,
+    SYSTEM as RECIPE_SYSTEM, compact_experiment, parse_choice, parse_model_json, recipe_id, should_pause,
 )
 
 
@@ -458,7 +458,7 @@ def _model_adopts(rnd, decision, parent_evidence, candidate_evidence, primary):
     reply = _model(rnd, 'Choose "keep" or "candidate". Return exactly {"selection":"keep"} or '
                          '{"selection":"candidate"}. Adopt only if public validation supports it.', context)
     try:
-        choice = json.loads(reply.text)
+        choice = parse_model_json(reply.text)
     except ValueError:
         return False
     return choice == {"selection": "candidate"} and primary_gain_met(

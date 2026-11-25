@@ -30,6 +30,15 @@ class RecipeChoiceTests(unittest.TestCase):
         reply = {**self.reply, "recipe_id": "keep", "evidence_refs": []}
         self.assertEqual(parse_choice(json.dumps(reply), {}, [])["kind"], "keep")
 
+    def test_single_fenced_object_preserves_recipe_validation(self):
+        fenced = "```json\n" + json.dumps(self.reply) + "\n```"
+        self.assertEqual(parse_choice(fenced, self.recipes, self.refs)["kind"], "train")
+        duplicate_fields = '```json\n{"recipe_id": "keep", ' + json.dumps(self.reply)[1:] + '\n```'
+        for invalid in ("Use this:\n" + fenced, fenced + "\n" + fenced, duplicate_fields,
+                        fenced.replace("current_release", "unreleased")):
+            with self.subTest(reply=invalid), self.assertRaises(ValueError):
+                parse_choice(invalid, self.recipes, self.refs)
+
     def test_context_retains_relative_result_and_drops_old_prose(self):
         item = dict(candidate_id="one", round=2, parent_metrics={"rmse": 10},
                     candidate_metrics={"rmse": 8}, hypothesis="long prior prose", cost={"cpu_seconds": 2})
