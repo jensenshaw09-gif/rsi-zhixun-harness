@@ -51,7 +51,15 @@ def main():
     from baselines.predict import predict
     from baselines.data import json_value
 
-    model = Model.load(args.checkpoint)
+    if args.task_id == "C":
+        # prediction.run invokes this worker by file, so the package root may
+        # be absent from sys.path in a standalone executor installation.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from trainer_harness.executor.c_residual import load_c_checkpoint
+
+        model = load_c_checkpoint(args.checkpoint, Model)
+    else:
+        model = Model.load(args.checkpoint)
     expected_task = "classification" if args.task_id == "A" else "regression"
     if model.meta.get("profile") != args.task_id or model.meta.get("task") != expected_task:
         raise ValueError("checkpoint task/profile mismatch")

@@ -244,3 +244,91 @@ class OfflineTracker:
         return {'schema_version': 1, 'status': 'failed' if any(m['status'] != 'projected' for m in mapping) else 'projected', 'mapping_path': str(target), 'mapping_sha256': hashlib.sha256(target.read_bytes()).hexdigest(), 'retries': retries, 'sync': 'offline_only', 'public_judge_link': None, 'public_judge_link_reason': export['public_judge_link_reason']}
 
 
+def export_contest_iterations(records: list[dict], output_dir: str | Path, *, task_id: str | None = None, project: str = 'v12-contest-offline') -> dict:
+    """Export V12 contest round/iteration records into offline SwanLab-compatible artifacts."""
+    root = Path(output_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    events_path = root / 'contest-iterations-events.jsonl'
+    sanitized_rows = []
+    for idx, rec in enumerate(records, 1):
+        if not isinstance(rec, dict):
+            continue
+        pm = rec.get('parent_metrics') or {}
+        cm = rec.get('candidate_metrics') or {}
+        row = {
+            'step': int(rec.get('round', idx)),
+            'task_id': task_id or rec.get('task_id'),
+            'candidate_id': rec.get('candidate_id'),
+            'race_candidate_id': rec.get('race_candidate_id'),
+            'family': rec.get('family'),
+            'selected': rec.get('selected_artifact_id') == rec.get('candidate_id'),
+            'gate_reason': rec.get('gate_reason'),
+            'host_primary_metric': rec.get('host_primary_metric'),
+            'parent_metrics': {k: v for k, v in pm.items() if isinstance(v, (int, float)) and not isinstance(v, bool)},
+            'candidate_metrics': {k: v for k, v in cm.items() if isinstance(v, (int, float)) and not isinstance(v, bool)},
+            'cost': rec.get('cost') or {},
+        }
+        sanitized_rows.append(row)
+    events_path.write_text(''.join(_json(r) + '\n' for r in sanitized_rows), encoding='utf-8')
+
+    swan_logdir = None
+    swan_status = 'jsonl_only'
+    try:
+        import socket
+        orig_connect = socket.socket.connect
+        orig_connect_ex = socket.socket.connect_ex
+        orig_create_conn = socket.create_connection
+
+        def _blocked(*args, **kwargs):
+            raise OSError('network disabled for offline export')
+
+        socket.socket.connect = _blocked
+        socket.socket.connect_ex = _blocked
+        socket.create_connection = _blocked
+        try:
+            import swanlab
+            swan_dir = root / 'swanlab-offline'
+            swan_dir.mkdir(parents=True, exist_ok=True)
+            exp_name = f"{task_id or 'contest'}-v12"
+            swanlab.init(
+                project=project,
+                experiment_name=exp_name,
+                mode='offline',
+                logdir=str(swan_dir),
+                config={'task_id': task_id, 'schema_version': 2, 'sync': 'offline_only'},
+            )
+            for row in sanitized_rows:
+                payload = {'selected': 1 if row['selected'] else 0}
+                for prefix, src in (('parent', row['parent_metrics']), ('candidate', row['candidate_metrics'])):
+                    for k, v in src.items():
+                        payload[f'{prefix}/{k}'] = v
+                if isinstance(row.get('host_primary_metric'), (int, float)):
+                    payload['host/primary_metric'] = row['host_primary_metric']
+                swanlab.log(payload, step=row['step'])
+            swanlab.finish()
+            swan_logdir = str(swan_dir)
+            swan_status = 'projected'
+        finally:
+            socket.socket.connect = orig_connect
+            socket.socket.connect_ex = orig_connect_ex
+            socket.create_connection = orig_create_conn
+    except Exception:
+        swan_status = 'jsonl_only'
+
+    summary = {
+        'schema_version': 1,
+        'sync': 'offline_only',
+        'status': swan_status,
+        'task_id': task_id,
+        'records_exported': len(sanitized_rows),
+        'events_path': str(events_path),
+        'events_sha256': hashlib.sha256(events_path.read_bytes()).hexdigest(),
+        'swanlab_logdir': swan_logdir,
+        'exported_at': _time(),
+    }
+    manifest_path = root / 'contest-swan-export.json'
+    manifest_path.write_text(_json(summary) + '\n', encoding='utf-8')
+    return summary
+
+
+

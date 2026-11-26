@@ -255,16 +255,31 @@ def round_replay(host_type, work, env, image, task, index, projection, parent_id
         elif len(previous) < target:
             context = json.loads(messages[-1]["content"])
             planned = context["iteration_plan"]
-            action = planned["preferred_action"]
+            recipe_id = planned.get("preferred_recipe_id")
+            if recipe_id is None:
+                action = planned["preferred_action"]
+                assert action not in planned["already_measured_on_this_parent_and_release"]
+                assert context["previous_experiment"] == expected_previous
+            else:
+                action = planned["permitted_recipes"][recipe_id]
+                assert planned["evidence_refs"] == (
+                    ["current_release", expected_previous["candidate_id"]] if expected_previous else ["current_release"]
+                )
+                assert (context["previous_experiment"] or {}).get("candidate_id") == (
+                    expected_previous["candidate_id"] if expected_previous else None
+                )
             assert planned["number"] == len(previous) + 1 and planned["target"] == target and planned["required"]
-            assert action not in planned["already_measured_on_this_parent_and_release"]
             assert context["protection_coverage_available"] == coverage
-            assert context["previous_experiment"] == expected_previous
             assert context["public_validation_rows"] == validation_rows
             if task in ("B", "C"):
                 assert context["validation_entity_count"] is None
                 assert context["protection_scope"] == "same public validation rows, paired odd/even panels, no entity inference"
-            if controlled_keep:
+            if recipe_id is not None:
+                answer = {"recipe_id": "keep" if controlled_keep else recipe_id,
+                          "evidence_refs": [] if controlled_keep else planned["evidence_refs"],
+                          "hypothesis": "Compare the measured public validation result.",
+                          "expected_evidence": "Use a paired public validation window."}
+            elif controlled_keep:
                 answer = {"kind": "keep", "stop_reason": "Control: keep once to prove no attempt is consumed."}
             else:
                 evidence = "Compare current public validation metrics."
@@ -396,7 +411,7 @@ def main():
     parser.add_argument("--sdk-archive", type=Path, required=True)
     parser.add_argument("--public-fixtures", type=Path, required=True)
     parser.add_argument("--image-tar", type=Path, required=True)
-    parser.add_argument("--docker-image", default="zhixun-harness:1.0.4-h0-v6")
+    parser.add_argument("--docker-image", default="zhixun-harness:1.0.4-h0-v9-test")
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, required=True)
     args = parser.parse_args()

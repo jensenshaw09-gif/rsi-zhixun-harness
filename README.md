@@ -1,4 +1,4 @@
-# 智训引擎参赛源码
+# 智训引擎 V9 本地验收源码
 
 提交方案从 U5 独立验收并封存的 F=H0 派生，使用赛事 Contest Harness SDK 1.0.4。训练师由赛事宿主网关调用 `Qwen/Qwen3.8-27B`。工业模型沿用 CPU 基线结构，按平台父检查点续训。历史 U4/U5 的实验使用当时的开发模型服务，其结果作为公开开发证据。
 
@@ -18,21 +18,29 @@
 在源码目录用 PowerShell 运行：
 
 ```powershell
-.\runtime\contest\build.ps1 -SdkArchive $sdk -OfficialBaselines $baselines -OutputTar .\harness-v6.tar
-docker run --rm --network none --read-only zhixun-harness:1.0.4-h0-v6 python3 /app/harness.py describe
+.\runtime\contest\build.ps1 -SdkArchive $sdk -OfficialBaselines $baselines -OutputTar .\harness-v9-local.tar
+docker run --rm --network none --read-only zhixun-harness:1.0.4-h0-v9-test python3 /app/harness.py describe
 ```
 
 赛事宿主分别运行 `python3 /app/harness.py describe`、`train` 或 `predict`。`train` 消费 `start` 与 RPC 响应帧，`predict` 读取逐条样本并立即输出。协议输出走 stdout，运行诊断走 stderr。
 
 训练数据用于梯度更新，验证数据用于诊断和选择。A 使用 Macro-F1 和逐类 F1，B 使用 RMSE 和 MAE，C 使用 RMSE 和正误差 P95。候选通过本地冻结门后，平台返回的主指标也须满足相同的提升门槛。
 
+V9 默认启用受限配方 ID、简化的前次证据和 C 尾部保护。NASA 每样本均值使用同一验证窗对照。低于 105 循环的公开验证子组至少有 30 行时，也检查该组的正误差 P95。A 加权交叉熵、B 全释放及 L2、C 工况残差通过 `HARN_V9_A_WEIGHTED`、`HARN_V9_B_WINDOW`、`HARN_V9_B_L2` 和 `HARN_V9_C_RESIDUAL` 在本地单独验证。默认采用 V8 的 A 训练配方、B 课程与普通 C 格式。当前镜像用途由配套验收回执确定。
+
 ## 跨轮实验与候选采用
 
 每个数据集的目标是至少完成三次收到有效测量回执的续训实验。每轮至多训练一次，使用宿主当前释放的训练投影和本轮声明的父检查点。默认学习率为基线的 0.3 倍，批大小为 128。A 前两次测量使用 1 个 epoch，后续默认 3 个。B/C 默认使用 1 个 epoch，逐个考察新增训练投影上的低学习率续训。
 
+宿主一次释放完整、顺序可验证的官方 B 训练投影时，各阶段在当前公开训练集内按完整寿命倒计时序列均衡选择，总量按轮次从 10% 增至 100%。对于已核验结构的完整 C 训练投影，采用按公开训练序列的可观测时间位置均衡出来的 90% 窗口。C 从官方父模型起步且时间充足时，优先测量 `5 epochs`、学习率倍率 `1.0`、批大小 `128`，时间较紧或父模型已经更新时优先测量低学习率单 epoch 配方。对于已经分段或结构不符合检查的投影，使用当前宿主释放的原训练窗口。算法使用公开训练样本的顺序与训练标签来选择窗口，公开验证投影完整保留。
+
+C 的官方训练入口复用固定特征结构的路径，父子公开评估共享同一份已经验证的验证数组并批量计算。SDK 预测入口仍逐条响应。回合回执记录实际训练窗口、来源摘要及提交前剩余时间，供排查预算问题。
+
 同一父检查点、同一训练投影和同一配方的组合只测量一次。训练数据或父检查点变化时，可用同一配方进行新的对照。若输入和父检查点均相同，则优先选尚未测量的备用配方。已有至少三次测量、且验证覆盖充分时，训练师仍可在第十轮内提出新的受限实验，并决定是否采用通过门槛的候选。
 
-首个结果确认后，下一次提案会收到上一次实验的结果，并须引用对应的候选 ID。`contest-iterations.json` 保存 SDK 已确认的全部本轮次实验记录，后续轮次通过只读 `/state` 恢复。计入实验次数需要完成真实续训、候选上传和有效的宿主测量回执。
+首个结果确认后，下一次提案会收到上一次实验的指标差、拒绝原因和可测成本，并须引用对应候选 ID。B/C 完成三次有效测量后，同一父模型的两次连续未达门会暂缓后续训练，直到父模型、显式实体覆盖或训练投影达到新的条件。`contest-iterations.json` 保存 SDK 已确认的实验记录，后续轮次通过只读 `/state` 恢复。计入实验次数需要完成真实续训、候选上传和有效的宿主测量回执。
+
+启动帧可省略 `run_id`。宿主未声明分块上传能力时，训练师完成保父决策并提交本轮结束回执。缺少状态挂载时，系统从当轮已核验的父检查点继续，并从宿主历史恢复可核对的候选测量。其余次数按随后收到的实际测量回执计数。回执中的 `state_source` 标明使用的状态来源，`state_saved` 标明本轮尝试持久化时的结果。
 
 候选测量和模型采用分别判定。A 使用原分类门控。B/C 在宿主明确提供完整实体元数据时使用原分组门控，B 的实体字段为 `meta.bearing`，C 的实体字段为 `meta.source_subset` 和 `meta.unit`。元数据完整且只覆盖一个实体时，原分组门判定覆盖不足。
 
@@ -46,7 +54,7 @@ B/C 的采用决策使用可核验的本轮平台父检查点。候选通过对�
 
 ## 验证与凭证
 
-离线模拟宿主入口为 `python -B .\runtime\contest\smoke_minimum_attempts.py --help`。运行时提供 SDK 原包、镜像归档和含合法公开投影与初始检查点的测试目录。指定 `--docker-image zhixun-harness:1.0.4-h0-v6` 可测试容器入口。`smoke_test.py` 提供共享测试辅助。U4 历史基准比较使用十次累计公开投影与全量固定验证集。数据和历史检查点仅作为离线复验输入保存。正式赛事结果以平台运行记录为准。
+离线模拟宿主入口为 `python -B .\runtime\contest\smoke_minimum_attempts.py --help`。运行时提供 SDK 原包、镜像归档和含合法公开投影与初始检查点的测试目录。指定 `--docker-image zhixun-harness:1.0.4-h0-v9-test` 可测试容器入口。`smoke_test.py` 提供共享测试辅助。U4 历史基准比较使用十次累计公开投影与全量固定验证集。数据和历史检查点仅作为离线复验输入保存。正式赛事结果以平台运行记录为准。
 
 候选回执的 RMSE 阈值可在装有 NumPy 和 psutil 的本地环境下验证。PowerShell 中设置 `$env:PYTHONPATH = (Resolve-Path .\src).Path`，运行 `python -B .\runtime\contest\test_candidate_selection.py`。
 

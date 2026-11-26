@@ -4,9 +4,11 @@ import os
 from pathlib import Path
 import json
 
+from .ab_training import A_WEIGHTED_CE, B_L2, BASELINE
 from .checkpoint import BASELINES, inspect, sha256, validate_lineage
 
 PACKS = {'A': 'cpu-a-guide-20261110-v1', 'B': 'cpu-b-rul-20261110-v1', 'C': 'cpu-c-guide-20261110-v1'}
+PLAIN_CHECKPOINT = "contest.cpu-mlp.v1"
 
 
 def _manifest(manifest):
@@ -30,6 +32,16 @@ def run(spec, output_dir, runner, event_callback=None):
                 raise ValueError('invalid ' + key)
         if type(spec.get('round_id')) is not int or spec['round_id'] < 1:
             raise ValueError('invalid round_id')
+        policy = spec.get("training_policy", BASELINE)
+        if policy not in (BASELINE, A_WEIGHTED_CE, B_L2):
+            raise ValueError("unknown training policy")
+        if policy == A_WEIGHTED_CE and (task != "A" or spec["round_id"] > 6):
+            raise ValueError("weighted cross entropy is available for A rounds 1–6")
+        if policy == B_L2 and task != "B":
+            raise ValueError("L2 training policy requires B")
+        residual_requested = spec.get("c_residual", False)
+        if type(residual_requested) is not bool or (residual_requested and task != "C"):
+            raise ValueError("C residual training requires an explicit C policy")
         if type(spec.get('extra_epochs')) is not int or spec['extra_epochs'] not in (1, 3, 5):
             raise ValueError('invalid extra_epochs')
         if isinstance(spec.get('learning_rate_multiplier'), bool) or spec.get('learning_rate_multiplier') not in (0.1, 0.3, 1):
@@ -60,7 +72,19 @@ def run(spec, output_dir, runner, event_callback=None):
         out.mkdir(parents=True, exist_ok=False)
         dest = out / 'candidate'
         lr = (0.002 if task == 'C' else 0.003) * spec['learning_rate_multiplier']
-        command = [spec['python_executable'], '-B', '-m', 'baselines.train', '--profile', task, '--train', str(train), '--validation', str(selection), '--output', str(dest), '--from-baseline' if spec['from_baseline'] else '--resume', str(parent), '--epochs', str(spec['extra_epochs']), '--learning-rate', str(lr), '--batch-size', str(spec['batch_size']), '--stage-id', str(spec['candidate_id'])]
+        residual_parent = task == "C" and initial["metadata"]["format"] != PLAIN_CHECKPOINT
+        use_residual = residual_requested or residual_parent
+        if use_residual:
+            trainer = "trainer_harness.executor.c_residual"
+        elif policy != BASELINE:
+            trainer = "trainer_harness.executor.ab_training"
+        elif spec.get("cached_cmapss_paths") is True:
+            trainer = "trainer_harness.executor.cmapss_features"
+        else:
+            trainer = "baselines.train"
+        command = [spec['python_executable'], '-B', '-m', trainer, '--profile', task, '--train', str(train), '--validation', str(selection), '--output', str(dest), '--from-baseline' if spec['from_baseline'] else '--resume', str(parent), '--epochs', str(spec['extra_epochs']), '--learning-rate', str(lr), '--batch-size', str(spec['batch_size']), '--stage-id', str(spec['candidate_id'])]
+        if policy != BASELINE:
+            command.extend(("--training-policy", policy))
         result['command'] = command
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1', BASELINE_CPU_THREADS='1', OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
         process = runner(command, cwd=str(pack), env=env, budget=spec['budget'], output_dir=str(out), stdin_path=None, event_callback=event_callback)
@@ -79,6 +103,24 @@ def run(spec, output_dir, runner, event_callback=None):
         report = json.loads(report_path.read_text(encoding='utf-8'))
         if (report.get('parent_checkpoint_sha256') != 'sha256:' + initial['sha256'] or report.get('checkpoint_sha256') != 'sha256:' + final['sha256'] or report.get('train_sha256') != 'sha256:' + spec['train_manifest']['sha256'] or report.get('validation_sha256') != 'sha256:' + spec['selection_manifest']['sha256'] or report.get('train_rows') != spec['train_manifest']['rows'] or report.get('learning_rate') != lr or report.get('batch_size') != spec['batch_size'] or any(report.get(k) != v for k, v in {'initial_epochs': initial['epochs'], 'initial_steps': initial['steps'], 'final_epochs': final['epochs'], 'final_steps': final['steps']}.items())):
             raise ValueError('training report mismatch')
+        if policy != BASELINE:
+            evidence = report.get("training_policy")
+            allowed = (A_WEIGHTED_CE, BASELINE) if policy == A_WEIGHTED_CE else (B_L2,)
+            if (not isinstance(evidence, dict) or evidence.get("requested") != policy
+                    or evidence.get("applied") not in allowed):
+                raise ValueError("training policy report mismatch")
+            result["training_policy"] = evidence
+        if use_residual:
+            if final["metadata"]["format"] == PLAIN_CHECKPOINT:
+                raise ValueError("C residual trainer returned a plain checkpoint")
+            if not residual_parent:
+                migration = report.get("migration")
+                if (not isinstance(migration, dict) or migration.get("inherited_state_exact") is not True
+                        or migration.get("parent_checkpoint_sha256") != "sha256:" + initial["sha256"]
+                        or type(migration.get("initial_prediction_max_difference")) not in (int, float)
+                        or migration["initial_prediction_max_difference"] != 0
+                        or migration.get("normalizer_train_sha256") != "sha256:" + spec["train_manifest"]["sha256"]):
+                    raise ValueError("C residual migration proof mismatch")
         result.update(status='completed', checkpoint_path=str(checkpoint), checkpoint_sha256=final['sha256'], final_epochs=final['epochs'], final_steps=final['steps'], artifact_manifest={'schema_version': 1, 'files': [{'path': str(p), 'sha256': sha256(p), 'bytes': p.stat().st_size} for p in (checkpoint, report_path, dest / 'history.jsonl')]})
     except Exception as exc:
         result['error'] = str(exc)

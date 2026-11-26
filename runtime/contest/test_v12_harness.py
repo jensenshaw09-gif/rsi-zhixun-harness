@@ -1,0 +1,365 @@
+"""V12 round-level harness tests: hybrid race, 1-RPC 27B, selective upload, predict cache, and SwanLab export."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+_CONTEST_DIR = Path(__file__).resolve().parent
+_SOURCE_ROOT = _CONTEST_DIR.parents[1]
+for p in (str(_CONTEST_DIR), str(_SOURCE_ROOT / "src")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import contest_submission as submission  # noqa: E402
+from test_hybrid_models import (  # noqa: E402
+    _make_dummy_a_rows,
+    _make_dummy_b_rows,
+    _make_dummy_c_rows,
+    _write_dummy_mlp,
+)
+from trainer_harness.executor.checkpoint import sha256  # noqa: E402
+from trainer_harness.executor.hybrid_models import BASE_CHECKPOINT_FILENAME, HYBRID_MODEL_FILENAME  # noqa: E402
+from trainer_harness.planner.v9_decision import parse_candidate_choice_with_fallback  # noqa: E402
+from trainer_harness.tracking.offline import export_contest_iterations  # noqa: E402
+
+
+class UnknownOutcome(RuntimeError):
+    code = "RPC_OUTCOME_UNKNOWN"
+
+
+def _make_round(
+    dataset_key: str,
+    prev_dir: Path,
+    train_rows: list[dict],
+    val_rows: list[dict],
+    *,
+    round_index: int = 1,
+    checkpoint_paths: list[str] | None = None,
+    wall_seconds: float = 120.0,
+    can_upload: bool = True,
+    mounted_state: dict | None = None,
+    model_reply_fn=None,
+    host_metric_value: float | None = None,
+    candidate_id: str = "host-cand-1",
+):
+    checkpoint_paths = checkpoint_paths or [BASE_CHECKPOINT_FILENAME]
+    ckpt_sha = sha256(prev_dir / BASE_CHECKPOINT_FILENAME)
+    call_ids: list[str] = []
+    saved: list[dict] = []
+
+    def model_side_effect(messages, **kwargs):
+        call_id = f"call-{len(call_ids) + 1}"
+        call_ids.append(call_id)
+        assert kwargs.get("enable_thinking") is False
+        ctx = json.loads(messages[-1]["content"])
+        if model_reply_fn is not None:
+            text = model_reply_fn(ctx)
+        else:
+            allowed = ctx.get("allowed_candidate_ids") or []
+            cid = allowed[0] if allowed else "keep"
+            text = json.dumps({
+                "candidate_id": cid,
+                "evidence_refs": ctx.get("evidence_refs", []),
+                "hypothesis": "Select strongest eligible candidate from local race.",
+                "expected_evidence": "Host confirms primary improvement with protections.",
+            })
+        return SimpleNamespace(text=text, call_id=call_id)
+
+    def parent_path(rel):
+        if rel not in checkpoint_paths:
+            raise ValueError(f"undeclared parent path: {rel}")
+        return prev_dir / rel
+
+    def state_workspace(path):
+        path.mkdir(parents=True, exist_ok=True)
+        if mounted_state is not None:
+            (path / submission.ITERATION_STATE_FILE).write_text(json.dumps(mounted_state), encoding="utf-8")
+        return path
+
+    def save_state(path):
+        saved.append(json.loads((path / submission.ITERATION_STATE_FILE).read_text(encoding="utf-8")))
+
+    metric_name = submission.CONTRACTS[dataset_key][1]
+    if host_metric_value is None:
+        host_metric_value = 0.95 if dataset_key == "A" else 1.0
+
+    def submit_candidate(directory, **kwargs):
+        return {
+            "artifact_id": candidate_id,
+            "summary": {"metrics": {metric_name: host_metric_value}},
+            "submitted_dir": str(directory),
+            "submitted_kwargs": kwargs,
+        }
+
+    return SimpleNamespace(
+        dataset_key=dataset_key,
+        task={
+            "task": submission.CONTRACTS[dataset_key][0],
+            "metric": metric_name,
+            "metric_direction": submission.CONTRACTS[dataset_key][2],
+        },
+        round_index=round_index,
+        frame={"run_id": f"run-{dataset_key}"},
+        wall_seconds=wall_seconds,
+        max_output_tokens=1024,
+        limits={"artifact_upload_protocol": "chunked-v1"} if can_upload else {},
+        state_path=str(prev_dir) if mounted_state is not None else None,
+        state_sha256="sha256:" + "a" * 64 if mounted_state is not None else "",
+        artifacts=[],
+        parent=SimpleNamespace(
+            artifact_id=f"parent-{dataset_key}-{round_index - 1}",
+            checkpoint_sha256="sha256:" + ckpt_sha,
+            descriptor={"checkpoint_paths": checkpoint_paths},
+            path=parent_path,
+        ),
+        history=lambda: [],
+        history_ids=[],
+        call_ids=call_ids,
+        model=Mock(side_effect=model_side_effect),
+        data=SimpleNamespace(
+            training_rows=lambda: iter(train_rows),
+            validation_rows=lambda: iter(val_rows),
+        ),
+        submit_candidate=Mock(side_effect=submit_candidate),
+        state_workspace=Mock(side_effect=state_workspace),
+        save_state=Mock(side_effect=save_state),
+        saved_states=saved,
+        finish=Mock(),
+    )
+
+
+class V12HarnessTests(unittest.TestCase):
+    def setUp(self):
+        submission._prediction_bundle.cache_clear()
+
+    def test_parse_candidate_choice_with_deterministic_fallback(self):
+        refs = ["current_release", "prev-1"]
+        allowed = ["c1", "c2"]
+        # Valid JSON
+        ok = parse_candidate_choice_with_fallback(
+            '{"candidate_id":"c2","evidence_refs":["current_release"],"hypothesis":"Try c2.","expected_evidence":"Lower RMSE."}',
+            allowed, refs, fallback_id="c1",
+        )
+        self.assertEqual(ok["candidate_id"], "c2")
+        self.assertFalse(ok["fallback_used"])
+
+        # Malformed / truncated / invalid ID falls back to deterministic best candidate c1
+        for bad in ("not json", '{"candidate_id":"unknown"}', "```json\n{bad"):
+            fb = parse_candidate_choice_with_fallback(bad, allowed, refs, fallback_id="c1")
+            self.assertEqual(fb["kind"], "select")
+            self.assertEqual(fb["candidate_id"], "c1")
+            self.assertTrue(fb["fallback_used"])
+
+        # Fallback to keep when no eligible candidate
+        fb_keep = parse_candidate_choice_with_fallback("bad", [], refs, fallback_id="keep")
+        self.assertEqual(fb_keep["kind"], "keep")
+        self.assertTrue(fb_keep["fallback_used"])
+
+    def test_round1_to_round2_hybrid_persistence_1_rpc_and_predict_cache(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work = tmp_path / "workspace"
+            work.mkdir()
+            prev1 = tmp_path / "prev1"
+            prev1.mkdir()
+            ckpt1 = prev1 / BASE_CHECKPOINT_FILENAME
+            _write_dummy_mlp(ckpt1, "B")
+            base_sha = sha256(ckpt1)
+
+            tr_rows = _make_dummy_b_rows(120, seed=10)
+            va_rows = _make_dummy_b_rows(70, seed=11)
+
+            uploaded_copy = tmp_path / "uploaded_r1"
+            uploaded_copy.mkdir()
+
+            with (
+                patch.object(submission, "WORKSPACE", work),
+                patch.dict(submission.BASELINES, {"B": base_sha}),
+            ):
+                rnd1 = _make_round("B", prev1, tr_rows, va_rows, round_index=1, host_metric_value=5.0)
+                orig_submit = rnd1.submit_candidate.side_effect
+
+                def capture_submit(directory, **kwargs):
+                    for rel in kwargs["checkpoint_paths"]:
+                        src = Path(directory) / rel
+                        (uploaded_copy / rel).write_bytes(src.read_bytes())
+                    return orig_submit(directory, **kwargs)
+
+                rnd1.submit_candidate.side_effect = capture_submit
+                submission.train(rnd1)
+
+                # Exactly 1 LLM RPC call, 1 submit_candidate with all produced checkpoint paths.
+                self.assertEqual(rnd1.model.call_count, 1)
+                rnd1.submit_candidate.assert_called_once()
+                ckpt_paths = rnd1.submit_candidate.call_args.kwargs["checkpoint_paths"]
+                self.assertIn(BASE_CHECKPOINT_FILENAME, ckpt_paths)
+                self.assertIn(HYBRID_MODEL_FILENAME, ckpt_paths)
+                rnd1.finish.assert_called_once()
+                finish_kw = rnd1.finish.call_args.kwargs
+                self.assertEqual(finish_kw["selected_artifact_id"], "host-cand-1")
+                self.assertEqual(len(finish_kw["model_call_ids"]), 1)
+
+                # Verify predict(sample, model_dir) works on both Round 1 plain baseline and Round 1 hybrid artifact.
+                sample = SimpleNamespace(task="regression", inputs=va_rows[0]["inputs"], dataset_key="B")
+                with patch.dict(os.environ, {"CONTEST_ARTIFACT_PATH": str(prev1 / BASE_CHECKPOINT_FILENAME)}):
+                    pred_base = submission.predict(sample, prev1)
+                self.assertGreaterEqual(pred_base["outputs"]["value"], 0.0)
+
+                with patch.dict(os.environ, {"CONTEST_ARTIFACT_PATH": str(uploaded_copy / BASE_CHECKPOINT_FILENAME)}):
+                    pred_hyb1 = submission.predict(sample, uploaded_copy)
+                    pred_hyb2 = submission.predict(sample, uploaded_copy)
+                self.assertEqual(pred_hyb1, pred_hyb2)
+                self.assertGreaterEqual(pred_hyb1["outputs"]["value"], 0.0)
+
+                # Round 4 (after quota >= 3) with identical uploaded hybrid parent & same data:
+                # skip redundant race & upload cleanly, making 1 RPC call.
+                quota_state = dict(
+                    rnd1.saved_states[0],
+                    experiments=[
+                        dict(rnd1.saved_states[0]["experiments"][0], round=1, candidate_id="host-cand-1"),
+                        dict(rnd1.saved_states[0]["experiments"][0], round=2, candidate_id="host-cand-2"),
+                        dict(rnd1.saved_states[0]["experiments"][0], round=3, candidate_id="host-cand-3"),
+                    ],
+                )
+                rnd4 = _make_round(
+                    "B",
+                    uploaded_copy,
+                    tr_rows,
+                    va_rows,
+                    round_index=4,
+                    checkpoint_paths=ckpt_paths,
+                    mounted_state=quota_state,
+                    candidate_id="host-cand-4",
+                )
+                submission.train(rnd4)
+                self.assertEqual(rnd4.model.call_count, 1)
+                rnd4.submit_candidate.assert_not_called()
+                self.assertEqual(rnd4.finish.call_args.kwargs["selected_artifact_id"], rnd4.parent.artifact_id)
+                self.assertEqual(rnd4.finish.call_args.kwargs["configuration"]["iteration"]["status"], "no_improving_candidate")
+
+                # Offline SwanLab export helper test
+                export_dir = tmp_path / "swan_export"
+                exported = export_contest_iterations(rnd1.saved_states[0]["experiments"], export_dir, task_id="B")
+                self.assertEqual(exported["records_exported"], 1)
+                self.assertTrue(Path(exported["events_path"]).is_file())
+                self.assertTrue((export_dir / "contest-swan-export.json").is_file())
+
+    def test_skipped_rounds_make_exactly_one_rpc_and_no_upload(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work = tmp_path / "workspace"
+            work.mkdir()
+            prev = tmp_path / "prev"
+            prev.mkdir()
+            _write_dummy_mlp(prev / BASE_CHECKPOINT_FILENAME, "A")
+            base_sha = sha256(prev / BASE_CHECKPOINT_FILENAME)
+            tr_rows = _make_dummy_a_rows(30, seed=1)
+            va_rows = _make_dummy_a_rows(20, seed=2)  # < 30 -> insufficient_validation
+
+            with (
+                patch.object(submission, "WORKSPACE", work),
+                patch.dict(submission.BASELINES, {"A": base_sha}),
+            ):
+                rnd = _make_round("A", prev, tr_rows, va_rows, round_index=1)
+                submission.train(rnd)
+                self.assertEqual(rnd.model.call_count, 1)
+                rnd.submit_candidate.assert_not_called()
+                rnd.finish.assert_called_once()
+                self.assertEqual(rnd.finish.call_args.kwargs["configuration"]["iteration"]["status"], "insufficient_validation")
+
+    def test_host_regression_keeps_parent_without_extra_model_call(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work = tmp_path / "workspace"
+            work.mkdir()
+            prev = tmp_path / "prev"
+            prev.mkdir()
+            _write_dummy_mlp(prev / BASE_CHECKPOINT_FILENAME, "B")
+            base_sha = sha256(prev / BASE_CHECKPOINT_FILENAME)
+            tr_rows = _make_dummy_b_rows(120, seed=5)
+            va_rows = _make_dummy_b_rows(70, seed=6)
+
+            with (
+                patch.object(submission, "WORKSPACE", work),
+                patch.dict(submission.BASELINES, {"B": base_sha}),
+            ):
+                rnd = _make_round("B", prev, tr_rows, va_rows, round_index=1, host_metric_value=1e9)
+                submission.train(rnd)
+                self.assertEqual(rnd.model.call_count, 1)
+                rnd.submit_candidate.assert_called_once()
+                self.assertEqual(rnd.finish.call_args.kwargs["selected_artifact_id"], rnd.parent.artifact_id)
+                self.assertEqual(
+                    rnd.finish.call_args.kwargs["configuration"]["iteration"]["candidate"]["gate_reason"],
+                    "host_no_net_gain",
+                )
+
+    def test_unknown_upload_outcome_propagates_cleanly(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work = tmp_path / "workspace"
+            work.mkdir()
+            prev = tmp_path / "prev"
+            prev.mkdir()
+            _write_dummy_mlp(prev / BASE_CHECKPOINT_FILENAME, "B")
+            base_sha = sha256(prev / BASE_CHECKPOINT_FILENAME)
+            tr_rows = _make_dummy_b_rows(120, seed=7)
+            va_rows = _make_dummy_b_rows(70, seed=8)
+
+            with (
+                patch.object(submission, "WORKSPACE", work),
+                patch.dict(submission.BASELINES, {"B": base_sha}),
+            ):
+                rnd = _make_round("B", prev, tr_rows, va_rows, round_index=1)
+                rnd.submit_candidate.side_effect = UnknownOutcome("rpc unknown")
+                with self.assertRaises(UnknownOutcome):
+                    submission.train(rnd)
+                rnd.finish.assert_not_called()
+
+    def test_prompt_exposes_quota_probe_and_retrain_flags(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work = tmp_path / "workspace"
+            work.mkdir()
+            prev = tmp_path / "prev"
+            prev.mkdir()
+            _write_dummy_mlp(prev / BASE_CHECKPOINT_FILENAME, "B")
+            base_sha = sha256(prev / BASE_CHECKPOINT_FILENAME)
+            tr_rows = _make_dummy_b_rows(120, seed=13)
+            va_rows = _make_dummy_b_rows(70, seed=14)
+            seen_ctx = {}
+
+            def capture_reply(ctx):
+                seen_ctx.update(ctx)
+                allowed = ctx.get("allowed_candidate_ids") or []
+                return json.dumps({
+                    "candidate_id": allowed[0] if allowed else "keep",
+                    "evidence_refs": ctx.get("evidence_refs", []),
+                    "hypothesis": "Capture prompt fields.",
+                    "expected_evidence": "Host checks protections.",
+                })
+
+            with (
+                patch.object(submission, "WORKSPACE", work),
+                patch.dict(submission.BASELINES, {"B": base_sha}),
+            ):
+                rnd = _make_round("B", prev, tr_rows, va_rows, round_index=1, model_reply_fn=capture_reply)
+                submission.train(rnd)
+                self.assertTrue(seen_ctx.get("candidates_retrained_on_current_release"))
+                quota = seen_ctx.get("measurement_quota")
+                self.assertIsInstance(quota, dict)
+                self.assertEqual(quota["measured_attempts"], 0)
+                self.assertEqual(quota["minimum_required"], submission.MINIMUM_ATTEMPTS)
+                self.assertIsInstance(quota["quota_probe_required"], bool)
+
+
+if __name__ == "__main__":
+    unittest.main()

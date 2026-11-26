@@ -1,0 +1,389 @@
+"""V12 local multi-candidate gating and compact validation diagnostics."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from typing import Any
+
+import numpy as np
+
+from .api import CLASSES, POLICY, primary_metric_valid, regression_metrics
+from .c_tail import LOW_RUL_LIMIT, MINIMUM_LOW_RUL_ROWS, tail_metrics
+from .public_regression import PUBLIC_REGRESSION_MIN_ROWS
+
+V12_GATE_POLICY = {
+    "schema_version": 2,
+    "mode": "v12_non_inferior_net_gain",
+    "a_class_drop_max": POLICY["a_class_drop_max"],
+    "b_relative_mae_rise_max": POLICY["b_relative_mae_rise_max"],
+    "c_positive_error_p95_absolute_rise_max": POLICY["c_positive_error_p95_absolute_rise_max"],
+    "c_positive_error_p95_relative_rise_max": POLICY["c_positive_error_p95_relative_rise_max"],
+    "c_nasa_non_worsening": True,
+    "c_low_rul_p95_non_worsening": True,
+    "minimum_rows": POLICY["minimum_rows"],
+    "minimum_ungrouped_regression_rows": PUBLIC_REGRESSION_MIN_ROWS,
+    "minimum_class_support": POLICY["minimum_class_support"],
+    "static_baseline_floor": True,
+}
+V12_GATE_SHA256 = hashlib.sha256(
+    json.dumps(V12_GATE_POLICY, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+).hexdigest()
+
+
+def _finite_nonneg(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value >= 0.0
+
+
+def net_primary_gain(task_id: str, parent_value: float, candidate_value: float, *, eps: float = 1e-9) -> bool:
+    """Return True iff candidate strictly improves primary metric over parent (no cliff)."""
+    if not primary_metric_valid(task_id, parent_value) or not primary_metric_valid(task_id, candidate_value):
+        return False
+    if task_id == "A":
+        return float(candidate_value) > float(parent_value) + eps
+    return float(candidate_value) < float(parent_value) - eps
+
+
+def meets_baseline_floor(
+    task_id: str,
+    candidate_metrics: dict[str, Any],
+    baseline_metrics: dict[str, Any] | None,
+    *,
+    eps: float = 1e-9,
+) -> bool:
+    """Ensure candidate does not underperform the static baseline floor on primary metric."""
+    if baseline_metrics is None:
+        return True
+    key = "macro_f1" if task_id == "A" else "rmse"
+    cand_val = candidate_metrics.get(key)
+    base_val = baseline_metrics.get(key)
+    if not primary_metric_valid(task_id, cand_val) or not primary_metric_valid(task_id, base_val):
+        return False
+    if task_id == "A":
+        return float(cand_val) >= float(base_val) - eps
+    return float(cand_val) <= float(base_val) + eps
+
+
+def compute_validation_metrics(
+    task_id: str,
+    preds: np.ndarray,
+    y_val: np.ndarray,
+    *,
+    x_val: np.ndarray | None = None,
+    include_diagnostics: bool = False,
+) -> dict[str, Any]:
+    """Compute vectorized public validation metrics, panels, and optional diagnostics."""
+    y_arr = np.asarray(y_val)
+    n = len(y_arr)
+    if n == 0 or len(preds) != n:
+        raise ValueError("validation predictions and targets must be non-empty and aligned")
+
+    if task_id == "A":
+        probs = np.asarray(preds, dtype=np.float64)
+        pred_idx = np.argmax(probs, axis=1) if probs.ndim == 2 else np.asarray(preds, dtype=np.int64)
+        y_idx = y_arr.astype(np.int64, copy=False)
+        confusion = [[0] * 6 for _ in range(6)]
+        for actual, predicted in zip(y_idx.tolist(), pred_idx.tolist(), strict=True):
+            confusion[actual][predicted] += 1
+        support = {label: sum(confusion[i]) for i, label in enumerate(CLASSES)}
+        class_f1: dict[str, float] = {}
+        for i, label in enumerate(CLASSES):
+            tp = confusion[i][i]
+            denom = support[label] + sum(confusion[r][i] for r in range(6))
+            class_f1[label] = 2.0 * tp / denom if denom else 0.0
+        accuracy = sum(confusion[i][i] for i in range(6)) / n
+        metrics: dict[str, Any] = {
+            "macro_f1": sum(class_f1.values()) / len(CLASSES),
+            "accuracy": accuracy,
+            "class_f1": class_f1,
+        }
+        result: dict[str, Any] = {
+            "task_id": "A",
+            "rows": n,
+            "support": support,
+            "metrics": metrics,
+            "panels": None,
+        }
+        if include_diagnostics:
+            off_diag = []
+            for i, act_lbl in enumerate(CLASSES):
+                for j, pred_lbl in enumerate(CLASSES):
+                    if i != j and confusion[i][j] > 0:
+                        off_diag.append({"actual": act_lbl, "predicted": pred_lbl, "count": confusion[i][j]})
+            off_diag.sort(key=lambda item: -item["count"])
+            result["diagnostics"] = {"top_confusions": off_diag[:4]}
+        return result
+
+    preds_1d = np.asarray(preds, dtype=np.float64)
+    y_1d = y_arr.astype(np.float64, copy=False)
+    if not np.isfinite(preds_1d).all() or (preds_1d < 0).any():
+        raise ValueError("invalid regression predictions")
+    metrics = regression_metrics(task_id, preds_1d, y_1d)
+    if task_id == "C":
+        metrics.update(tail_metrics(preds_1d, y_1d))
+    panels = None
+    if n >= POLICY["minimum_rows"]:
+        panels = [
+            {"rows": len(y_1d[offset::2]), "metrics": regression_metrics(task_id, preds_1d[offset::2], y_1d[offset::2])}
+            for offset in (0, 1)
+        ]
+    result = {
+        "task_id": task_id,
+        "rows": n,
+        "support": {"rows": n},
+        "metrics": metrics,
+        "panels": panels,
+    }
+    if include_diagnostics:
+        err = preds_1d - y_1d
+        diag: dict[str, Any] = {
+            "mean_bias": round(float(np.mean(err)), 4),
+            "abs_err_p95": round(float(np.quantile(np.abs(err), 0.95)), 4),
+        }
+        if task_id == "C":
+            low_mask = y_1d < LOW_RUL_LIMIT
+            high_mask = ~low_mask
+            diag["low_rul_rmse"] = round(float(np.sqrt(np.mean(err[low_mask] ** 2))), 4) if np.any(low_mask) else None
+            diag["low_rul_overestimate_rate"] = round(float(np.mean(err[low_mask] > 0)), 4) if np.any(low_mask) else None
+            diag["high_rul_rmse"] = round(float(np.sqrt(np.mean(err[high_mask] ** 2))), 4) if np.any(high_mask) else None
+            if x_val is not None and len(x_val) == n:
+                # Bucket settings by rounded operating point for concise per-regime error attribution.
+                settings_key = np.round(np.asarray(x_val, dtype=np.float64)[:, 21:], 0)
+                uniq, inv = np.unique(settings_key, axis=0, return_inverse=True)
+                regime_stats = []
+                for r_idx in range(min(8, len(uniq))):
+                    mask = inv == r_idx
+                    if int(np.sum(mask)) >= 10:
+                        regime_stats.append({
+                            "regime": r_idx,
+                            "rows": int(np.sum(mask)),
+                            "rmse": round(float(np.sqrt(np.mean(err[mask] ** 2))), 3),
+                        })
+                regime_stats.sort(key=lambda item: -item["rmse"])
+                diag["worst_regimes"] = regime_stats[:4]
+        result["diagnostics"] = diag
+    return result
+
+
+def _p95_protected(parent_val: float, cand_val: float) -> bool:
+    if not _finite_nonneg(parent_val) or not _finite_nonneg(cand_val):
+        return False
+    allowed_rise = max(
+        float(POLICY["c_positive_error_p95_absolute_rise_max"]),
+        float(POLICY["c_positive_error_p95_relative_rise_max"]) * float(parent_val),
+    )
+    return float(cand_val) - float(parent_val) <= allowed_rise + 1e-12
+
+
+def _b_mae_protected(parent_mae: float, cand_mae: float) -> bool:
+    if not _finite_nonneg(parent_mae) or not _finite_nonneg(cand_mae):
+        return False
+    denom = max(float(parent_mae), float(POLICY["positive_scale_floor"]))
+    return (float(cand_mae) - float(parent_mae)) / denom <= float(POLICY["b_relative_mae_rise_max"]) + 1e-12
+
+
+def v12_gate(
+    task_id: str,
+    parent_eval: dict[str, Any],
+    candidate_eval: dict[str, Any],
+    *,
+    entity_count: int | None = None,
+    baseline_eval: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """V12 non-inferior protection + net primary gain + baseline floor gate."""
+    result: dict[str, Any] = {
+        "schema_version": 2,
+        "decision": "keep_current",
+        "primary_reason": "invalid_evidence",
+        "gate_config_sha256": V12_GATE_SHA256,
+        "mode": "public_rows" if task_id in ("B", "C") and entity_count is None else "v12_local",
+    }
+    if task_id not in ("A", "B", "C"):
+        return result
+    rows = parent_eval.get("rows")
+    if type(rows) is not int or rows != candidate_eval.get("rows") or rows < POLICY["minimum_rows"]:
+        result["primary_reason"] = "insufficient_validation"
+        return result
+
+    pm = parent_eval.get("metrics") or {}
+    cm = candidate_eval.get("metrics") or {}
+    bm = baseline_eval.get("metrics") if baseline_eval is not None else None
+
+    if not meets_baseline_floor(task_id, cm, bm):
+        result["primary_reason"] = "below_baseline_floor"
+        return result
+
+    primary_key = "macro_f1" if task_id == "A" else "rmse"
+    if not net_primary_gain(task_id, pm.get(primary_key), cm.get(primary_key)):
+        result["primary_reason"] = "no_primary_gain"
+        return result
+
+    if task_id == "A":
+        support = parent_eval.get("support") or {}
+        p_cf1 = pm.get("class_f1") or {}
+        c_cf1 = cm.get("class_f1") or {}
+        for label in CLASSES:
+            if support and support.get(label, 0) < POLICY["minimum_class_support"]:
+                continue
+            pv, cv = p_cf1.get(label), c_cf1.get(label)
+            if not _finite_nonneg(pv) or not _finite_nonneg(cv):
+                result["primary_reason"] = "invalid_class_metrics"
+                return result
+            if float(pv) - float(cv) > float(POLICY["a_class_drop_max"]) + 1e-12:
+                result["primary_reason"] = f"a_class_f1_drop:{label}"
+                return result
+        result.update(decision="adopt_candidate", primary_reason="adopt")
+        return result
+
+    # Regression tasks B and C
+    if entity_count is not None:
+        if type(entity_count) is not int or entity_count < POLICY["minimum_devices"]:
+            result["primary_reason"] = "insufficient_entities"
+            return result
+    else:
+        if rows < PUBLIC_REGRESSION_MIN_ROWS:
+            result["primary_reason"] = "insufficient_public_rows"
+            return result
+
+    p_panels = parent_eval.get("panels")
+    c_panels = candidate_eval.get("panels")
+    if entity_count is None:
+        if (
+            not isinstance(p_panels, list)
+            or not isinstance(c_panels, list)
+            or len(p_panels) != 2
+            or len(c_panels) != 2
+            or [p.get("rows") for p in p_panels] != [p.get("rows") for p in c_panels]
+            or sum(p.get("rows", 0) for p in p_panels) != rows
+        ):
+            result["primary_reason"] = "invalid_public_panels"
+            return result
+        for idx, (pp, cp) in enumerate(zip(p_panels, c_panels, strict=True)):
+            ppm, cpm = pp.get("metrics") or {}, cp.get("metrics") or {}
+            if not primary_metric_valid(task_id, ppm.get("rmse")) or not primary_metric_valid(task_id, cpm.get("rmse")):
+                result["primary_reason"] = "invalid_public_metrics"
+                return result
+            if float(cpm["rmse"]) > float(ppm["rmse"]) + 1e-9:
+                result["primary_reason"] = f"panel_{idx}_rmse_regressed"
+                return result
+
+    if task_id == "B":
+        if not _b_mae_protected(pm.get("mae"), cm.get("mae")):
+            result["primary_reason"] = "b_mae_regressed"
+            return result
+        if entity_count is None:
+            for idx, (pp, cp) in enumerate(zip(p_panels, c_panels, strict=True)):
+                if not _b_mae_protected(pp["metrics"].get("mae"), cp["metrics"].get("mae")):
+                    result["primary_reason"] = f"panel_{idx}_mae_regressed"
+                    return result
+        result.update(decision="adopt_candidate", primary_reason="adopt")
+        return result
+
+    # Task C protections: global P95, panel P95, NASA mean, low-RUL P95
+    if not _p95_protected(pm.get("positive_error_p95"), cm.get("positive_error_p95")):
+        result["primary_reason"] = "c_p95_regressed"
+        return result
+    if entity_count is None:
+        for idx, (pp, cp) in enumerate(zip(p_panels, c_panels, strict=True)):
+            if not _p95_protected(pp["metrics"].get("positive_error_p95"), cp["metrics"].get("positive_error_p95")):
+                result["primary_reason"] = f"panel_{idx}_p95_regressed"
+                return result
+    if not _finite_nonneg(pm.get("nasa_mean")) or not _finite_nonneg(cm.get("nasa_mean")):
+        result["primary_reason"] = "c_tail_evidence_invalid"
+        return result
+    if float(cm["nasa_mean"]) > float(pm["nasa_mean"]) + 1e-9:
+        result["primary_reason"] = "c_nasa_mean_worsened"
+        return result
+    low_rows = pm.get("low_rul_rows", 0)
+    if type(low_rows) is int and low_rows >= MINIMUM_LOW_RUL_ROWS:
+        p_low = pm.get("low_rul_positive_error_p95")
+        c_low = cm.get("low_rul_positive_error_p95")
+        if not _finite_nonneg(p_low) or not _finite_nonneg(c_low):
+            result["primary_reason"] = "c_tail_evidence_invalid"
+            return result
+        if float(c_low) > float(p_low) + 1e-9:
+            result["primary_reason"] = "c_low_rul_tail_worsened"
+            return result
+
+    result.update(decision="adopt_candidate", primary_reason="adopt")
+    return result
+
+
+def candidate_rank_key(task_id: str, candidate_entry: dict[str, Any]) -> tuple[Any, ...]:
+    """Deterministic ranking key for selecting best candidate (smaller tuple is better)."""
+    metrics = candidate_entry["eval"]["metrics"]
+    if task_id == "A":
+        return (-round(float(metrics["macro_f1"]), 10), -round(float(metrics["accuracy"]), 10), candidate_entry["candidate_id"])
+    if task_id == "B":
+        return (round(float(metrics["rmse"]), 10), round(float(metrics["mae"]), 10), candidate_entry["candidate_id"])
+    nasa = max(0.0, float(metrics.get("nasa_mean", 0.0)))
+    c_score = float(metrics["rmse"]) + 1.0 * math.log1p(nasa)
+    return (
+        round(c_score, 6),
+        round(float(metrics["rmse"]), 10),
+        round(nasa, 6),
+        candidate_entry["candidate_id"],
+    )
+
+
+def compact_candidate_table(
+    task_id: str,
+    parent_eval: dict[str, Any],
+    evaluated_candidates: list[dict[str, Any]],
+    *,
+    max_rows: int = 8,
+) -> list[dict[str, Any]]:
+    """Build a compact comparison table of local race candidates for the 27B prompt."""
+    pm = parent_eval["metrics"]
+    eligible = sorted([c for c in evaluated_candidates if c["gate"]["decision"] == "adopt_candidate"],
+                      key=lambda c: candidate_rank_key(task_id, c))
+    rejected = sorted([c for c in evaluated_candidates if c["gate"]["decision"] != "adopt_candidate"],
+                      key=lambda c: candidate_rank_key(task_id, c))
+    ordered = eligible[: max(1, max_rows - 2)] + rejected[:2]
+    if len(ordered) < max_rows:
+        seen = {c["candidate_id"] for c in ordered}
+        for c in eligible + rejected:
+            if c["candidate_id"] not in seen:
+                ordered.append(c)
+                seen.add(c["candidate_id"])
+            if len(ordered) >= max_rows:
+                break
+
+    rows = []
+    for c in ordered[:max_rows]:
+        cm = c["eval"]["metrics"]
+        entry: dict[str, Any] = {
+            "candidate_id": c["candidate_id"],
+            "family": c["family"],
+            "eligible": c["gate"]["decision"] == "adopt_candidate",
+            "gate_reason": c["gate"]["primary_reason"],
+            "train_wall_s": c.get("train_wall_s"),
+        }
+        if task_id == "A":
+            min_cls_delta = min(cm["class_f1"][k] - pm["class_f1"][k] for k in CLASSES)
+            entry.update(
+                macro_f1=round(float(cm["macro_f1"]), 5),
+                delta_macro_f1=round(float(cm["macro_f1"] - pm["macro_f1"]), 5),
+                min_class_f1_delta=round(float(min_cls_delta), 5),
+            )
+        elif task_id == "B":
+            entry.update(
+                rmse=round(float(cm["rmse"]), 3),
+                delta_rmse=round(float(cm["rmse"] - pm["rmse"]), 3),
+                mae=round(float(cm["mae"]), 3),
+                delta_mae=round(float(cm["mae"] - pm["mae"]), 3),
+            )
+        else:
+            entry.update(
+                rmse=round(float(cm["rmse"]), 3),
+                delta_rmse=round(float(cm["rmse"] - pm["rmse"]), 3),
+                nasa_mean=round(float(cm["nasa_mean"]), 1),
+                low_rul_p95=(
+                    round(float(cm["low_rul_positive_error_p95"]), 2)
+                    if cm.get("low_rul_positive_error_p95") is not None else None
+                ),
+                p95=round(float(cm["positive_error_p95"]), 2),
+            )
+        rows.append(entry)
+    return rows

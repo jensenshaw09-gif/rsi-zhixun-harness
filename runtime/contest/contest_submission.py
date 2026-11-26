@@ -1,224 +1,76 @@
-"""Official contest_harness 1.0.4 boundary for the frozen industrial trainer."""
+"""Official contest_harness 1.0.4 V12 submission: hybrid race, non-inferior gating, 1-RPC 27B selector."""
+
+from __future__ import annotations
 
 from collections import Counter
 from functools import lru_cache
 import hashlib
-import importlib
-import importlib.util
 import json
 import math
 import os
 from pathlib import Path
-import sys
 import tempfile
 import time
 
 import numpy as np
 
-from trainer_harness.evaluation.api import (
-    CLASSES, POLICY, gate, primary_gain_met, primary_metric_valid, regression_metrics,
+from trainer_harness.evaluation.api import CLASSES, POLICY, primary_metric_valid
+from trainer_harness.evaluation.v12_gate import (
+    V12_GATE_SHA256,
+    candidate_rank_key,
+    compact_candidate_table,
+    compute_validation_metrics,
+    meets_baseline_floor,
+    net_primary_gain,
+    v12_gate,
 )
-from trainer_harness.evaluation.public_regression import PUBLIC_REGRESSION_MIN_ROWS, public_regression_gate
-from trainer_harness.executor.api import execute_under_host_limits
-from trainer_harness.executor.checkpoint import BASELINES, inspect, sha256
-from trainer_harness.executor.predict_worker import validate_payload
-from trainer_harness.executor.train import PACKS
-from trainer_harness.planner.adapter import SYSTEM, validate_action
-
+from trainer_harness.executor.checkpoint import BASELINES, sha256
+from trainer_harness.executor.hybrid_features import (
+    extract_dataset,
+    feature_drift_summary,
+)
+from trainer_harness.executor.hybrid_models import (
+    BASE_CHECKPOINT_FILENAME,
+    HYBRID_MODEL_FILENAME,
+    HybridBundle,
+    HybridComponent,
+    blend_bundles,
+    bundle_sha256,
+    load_bundle,
+    predict_batch,
+    predict_one,
+    race_candidates,
+    save_bundle,
+)
+from trainer_harness.planner.v9_decision import (
+    CANDIDATE_SYSTEM,
+    compact_experiment,
+    parse_candidate_choice_with_fallback,
+)
 
 TASKS = ("classification", "regression")
-CONTRACTS = {"A": ("classification", "macro_f1", "higher"),
-             "B": ("regression", "rmse", "lower"),
-             "C": ("regression", "rmse", "lower")}
+CONTRACTS = {
+    "A": ("classification", "macro_f1", "higher"),
+    "B": ("regression", "rmse", "lower"),
+    "C": ("regression", "rmse", "lower"),
+}
 REGRESSION_UNITS = {"B": "minutes", "C": "cycles"}
 ENTITY_FIELDS = {"B": ("bearing",), "C": ("source_subset", "unit")}
 PREDICT_ARGV = ("python3", "/app/harness.py", "predict")
 BASELINE_ROOT = Path("/opt/official-baselines")
 WORKSPACE = Path("/workspace")
 SEED = 42
-MAX_PROJECTION_BYTES = 128 * 1024 * 1024
 MINIMUM_ATTEMPTS = 3
 MAXIMUM_ATTEMPTS = 10
 ITERATION_STATE_FILE = "contest-iterations.json"
-ITERATION_WALL_CAP = 60
 ITERATION_UPLOAD_RESERVE = 10
-ACTION_FIELDS = ("extra_epochs", "learning_rate_multiplier", "batch_size")
-ALTERNATE_RECIPES = {
-    "A": ((1, 0.3, 128), (3, 0.3, 128), (1, 1, 64), (1, 0.1, 128)),
-    "B": ((1, 0.1, 128), (1, 0.3, 64), (3, 0.1, 128)),
-    "C": ((1, 0.3, 256), (1, 0.1, 128), (1, 0.1, 256)),
-}
+RACE_CPU_BUDGET_MIN = 1.5
+RACE_CPU_BUDGET_MAX = 3.5
+BLEND_REFINEMENT_ALPHAS = (0.9, 0.85, 0.8, 0.65, 0.55, 0.35, 0.25, 0.15, 0.08)
 
 
 def _encode(value):
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
-                      separators=(",", ":"))
-
-
-@lru_cache(maxsize=len(PACKS))
-def _baseline(dataset):
-    directory = BASELINE_ROOT / PACKS[dataset] / "baselines"
-    namespace = f"_contest_baseline_{dataset}"
-    spec = importlib.util.spec_from_file_location(namespace, directory / "__init__.py",
-                                                 submodule_search_locations=[str(directory)])
-    package = importlib.util.module_from_spec(spec)
-    sys.modules[namespace] = package
-    spec.loader.exec_module(package)
-    return (importlib.import_module(f"{namespace}.model").Model,
-            importlib.import_module(f"{namespace}.predict").predict)
-
-
-def _model_payload(dataset, model, inputs):
-    payload = _baseline(dataset)[1](model, inputs)
-    validate_payload(dataset, payload)
-    if dataset == "A":
-        scores = payload["outputs"]
-        winner = max(range(len(scores)), key=lambda index: scores[index]["score"])
-        top = scores[winner]["score"]
-        # NumPy argmax selects the first tied class. Retain that decision and
-        # produce a unique maximum, as the SDK's classification contract requires.
-        for index, item in enumerate(scores):
-            if index != winner and item["score"] == top:
-                item["score"] = math.nextafter(top, 0.0)
-    return payload
-
-
-def _parent(rnd):
-    paths = rnd.parent.descriptor["checkpoint_paths"]
-    if len(paths) != 1:
-        raise ValueError("expected one declared industrial checkpoint")
-    parent = rnd.parent.path(paths[0])
-    identity = inspect(parent, rnd.dataset_key)
-    if identity["sha256"] != rnd.parent.checkpoint_sha256.removeprefix("sha256:"):
-        raise ValueError("parent checkpoint digest does not match the start frame")
-    if rnd.round_index == 1 and identity["sha256"] != BASELINES[rnd.dataset_key]:
-        raise ValueError("first round requires the frozen official baseline")
-    return parent, identity
-
-
-def _public_entity(row, fields):
-    meta = row.get("meta")
-    if not isinstance(meta, dict):
-        return None
-    values = tuple(meta.get(field) for field in fields)
-    if any(type(value) not in (str, int) or not str(value).strip() for value in values):
-        return None
-    return tuple(str(value).strip() for value in values)
-
-
-def _projection(rows, path, dataset, *, validation=False):
-    task = CONTRACTS[dataset][0]
-    fields = ENTITY_FIELDS.get(dataset) if validation else None
-    seen = set()
-    support = Counter()
-    entities = set()
-    missing_entities = 0
-    byte_count = 0
-    with path.open("xb") as stream:
-        for row in rows:
-            identity = row["id"]
-            answer = row["answer"]
-            if not identity or identity in seen or not isinstance(row["inputs"], (dict, list)):
-                raise ValueError("invalid or duplicate public sample")
-            if task == "classification":
-                if not isinstance(answer, str) or answer not in CLASSES:
-                    raise ValueError("invalid public class label")
-                support[answer] += 1
-            elif type(answer) not in (int, float) or not math.isfinite(answer) or answer < 0:
-                raise ValueError("invalid public regression target")
-            if fields is not None:
-                entity = _public_entity(row, fields)
-                if entity is None:
-                    missing_entities += 1
-                else:
-                    entities.add(entity)
-            seen.add(identity)
-            line = (_encode({"id": identity, "inputs": row["inputs"], "answer": answer}) + "\n").encode()
-            byte_count += len(line)
-            if byte_count > MAX_PROJECTION_BYTES:
-                raise ValueError("public projection exceeds the frozen baseline file limit")
-            stream.write(line)
-    manifest = {"path": str(path), "sha256": sha256(path), "rows": len(seen),
-                "entity_count": len(entities) if fields is not None and not missing_entities else None,
-                "known_entities": len(entities), "missing_entity_rows": missing_entities}
-    return manifest, seen, dict(support)
-
-
-def _classification_evidence(dataset, checkpoint, selection):
-    model = _baseline(dataset)[0].load(checkpoint)
-    expected = Counter()
-    predicted = Counter()
-    true_positive = Counter()
-    digest = hashlib.sha256()
-    with Path(selection["path"]).open(encoding="utf-8") as stream:
-        for line in stream:
-            row = json.loads(line)
-            scores = _model_payload(dataset, model, row["inputs"])["outputs"]
-            prediction = max(scores, key=lambda item: item["score"])["label"]
-            label = row["answer"]
-            expected[label] += 1
-            predicted[prediction] += 1
-            if label == prediction:
-                true_positive[label] += 1
-            digest.update((_encode({"id": row["id"], "outputs": scores}) + "\n").encode())
-    support = {label: expected[label] for label in CLASSES}
-    class_f1 = {label: 2 * true_positive[label] / max(1, expected[label] + predicted[label])
-                for label in CLASSES}
-    return {"checkpoint_sha256": sha256(checkpoint), "prediction_sha256": digest.hexdigest(),
-            "selection_sha256": selection["sha256"], "rows": selection["rows"], "task_id": dataset,
-            "status": "ok", "label_status": "available", "units": "class", "entity_count": None,
-            "support": support, "metrics": {"macro_f1": sum(class_f1.values()) / len(CLASSES),
-                                             "accuracy": sum(true_positive.values()) / selection["rows"],
-                                             "class_f1": class_f1}}
-
-
-def _regression_evidence(dataset, checkpoint, selection):
-    model = _baseline(dataset)[0].load(checkpoint)
-    answers, predictions = [], []
-    digest = hashlib.sha256()
-    with Path(selection["path"]).open(encoding="utf-8") as stream:
-        for line in stream:
-            row = json.loads(line)
-            outputs = _model_payload(dataset, model, row["inputs"])["outputs"]
-            predictions.append(outputs["value"])
-            answers.append(row["answer"])
-            digest.update((_encode({"id": row["id"], "outputs": outputs}) + "\n").encode())
-    if not answers or len(answers) != selection["rows"]:
-        raise ValueError("public validation row count mismatch")
-    entities = selection.get("entity_count")
-    evidence = {"checkpoint_sha256": sha256(checkpoint), "prediction_sha256": digest.hexdigest(),
-                "selection_sha256": selection["sha256"], "rows": selection["rows"], "task_id": dataset,
-                "status": "ok", "label_status": "available", "units": REGRESSION_UNITS[dataset],
-                "entity_count": entities, "support": {"rows": len(answers), "entities": entities},
-                "metrics": regression_metrics(dataset, predictions, answers)}
-    if entities is None and len(answers) >= POLICY["minimum_rows"]:
-        # The read order is identical for both checkpoints. Row IDs are not used to form panels.
-        evidence["panels"] = [
-            {"rows": len(answers[offset::2]),
-             "metrics": regression_metrics(dataset, predictions[offset::2], answers[offset::2])}
-            for offset in (0, 1)
-        ]
-    return evidence
-
-
-def _public_evidence(dataset, checkpoint, selection):
-    if CONTRACTS[dataset][0] == "classification":
-        return _classification_evidence(dataset, checkpoint, selection)
-    return _regression_evidence(dataset, checkpoint, selection)
-
-
-def _model(rnd, instruction, context):
-    return rnd.model([{"role": "system", "content": instruction},
-                      {"role": "user", "content": _encode(context)}],
-                     max_tokens=min(1024, rnd.max_output_tokens), temperature=0,
-                     enable_thinking=False)
-
-
-def _finish(rnd, selection, reason, *, hypothesis="保守续训并保护公开验证表现。",
-            change="保留当前检查点。", configuration=None):
-    rnd.finish(selected_artifact_id=selection, hypothesis=hypothesis, change_summary=change,
-               reason=reason, configuration=configuration or {}, seed=SEED,
-               history_ids=list(rnd.history_ids), model_call_ids=list(rnd.call_ids))
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
 
 def _remaining_wall(rnd, timestamp):
@@ -226,36 +78,195 @@ def _remaining_wall(rnd, timestamp):
     return limit - (time.monotonic() - timestamp)
 
 
-def _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root, *, wall_cap=120):
-    # Leave room for public validation, candidate upload and round acknowledgement.
-    wall_seconds = min(wall_cap, _remaining_wall(rnd, timestamp) - 30)
-    if wall_seconds < 5:
-        return None
-    action_id = f"sdk-{rnd.dataset_key}-{rnd.round_index}"
-    spec = {"schema_version": 1, "task_id": rnd.dataset_key, "round_id": rnd.round_index,
-            "from_baseline": rnd.round_index == 1, "candidate_id": action_id, "attempt_id": action_id,
-            "source_root": str(BASELINE_ROOT), "python_executable": sys.executable,
-            "parent_checkpoint": str(parent), "parent_checkpoint_sha256": identity["sha256"],
-            "train_manifest": training, "selection_manifest": selection,
-            "extra_epochs": action["extra_epochs"], "learning_rate_multiplier": action["learning_rate_multiplier"],
-            "batch_size": action["batch_size"],
-            "budget": {"wall_seconds": wall_seconds, "cpu_seconds": wall_seconds,
-                       "memory_bytes": 2 * 1024**3, "disk_bytes": 128 * 1024**2}}
-    return execute_under_host_limits(spec, str(root / "industrial"))
+def _parent(rnd):
+    paths = list(rnd.parent.descriptor["checkpoint_paths"])
+    if not paths or BASE_CHECKPOINT_FILENAME not in paths:
+        raise ValueError("expected checkpoint.npz in declared checkpoint_paths")
+    resolved = {rel: rnd.parent.path(rel) for rel in paths}
+    ckpt_path = resolved[BASE_CHECKPOINT_FILENAME]
+    ckpt_sha = sha256(ckpt_path)
+    if ckpt_sha != rnd.parent.checkpoint_sha256.removeprefix("sha256:"):
+        raise ValueError("parent checkpoint digest does not match the start frame")
+    if rnd.round_index == 1 and (len(paths) != 1 or ckpt_sha != BASELINES[rnd.dataset_key]):
+        raise ValueError("first round requires the frozen official baseline")
+
+    parent_dir = ckpt_path.parent
+    bundle = load_bundle(rnd.dataset_key, parent_dir, baseline_dir=BASELINE_ROOT)
+    # Only trust hybrid_model.pkl if it was declared in checkpoint_paths and verified above.
+    if not bundle.is_plain_base_mlp and HYBRID_MODEL_FILENAME not in resolved:
+        bundle = load_bundle(rnd.dataset_key, ckpt_path, baseline_dir=BASELINE_ROOT)
+
+    identity = {
+        "sha256": ckpt_sha,
+        "bundle_sha256": bundle_sha256(parent_dir, paths),
+        "checkpoint_paths": paths,
+        "epochs": int(bundle.base_mlp.meta.get("epochs", 0)),
+        "steps": int(bundle.base_mlp.meta.get("steps", 0)),
+        "family": bundle.family,
+        "is_plain_base_mlp": bundle.is_plain_base_mlp,
+    }
+    return parent_dir, bundle, identity
 
 
-def _iteration_progress(rnd, root):
-    path = rnd.state_workspace(root / "iteration-state") / ITERATION_STATE_FILE
-    expected = {"schema": 1, "dataset_key": rnd.dataset_key, "run_id": rnd.frame["run_id"]}
+def _entity_stats(meta_list, dataset):
+    fields = ENTITY_FIELDS.get(dataset)
+    if fields is None:
+        return None, 0, 0, []
+    entities = set()
+    missing = 0
+    for meta in meta_list:
+        if not isinstance(meta, dict):
+            missing += 1
+            continue
+        vals = tuple(meta.get(f) for f in fields)
+        if any(type(v) not in (str, int) or not str(v).strip() for v in vals):
+            missing += 1
+        else:
+            entities.add(tuple(str(v).strip() for v in vals))
+    entity_count = len(entities) if not missing else None
+    signatures = (
+        sorted(hashlib.sha256(_encode(e).encode()).hexdigest()[:16] for e in entities)
+        if entities and not missing
+        else []
+    )
+    return entity_count, len(entities), missing, signatures
+
+
+def _split_sha256(path_hint, ids, y):
+    if isinstance(path_hint, (str, Path)):
+        p = Path(path_hint)
+        if p.is_file():
+            return sha256(p)
+    h = hashlib.sha256()
+    for sid, val in zip(ids, y.tolist(), strict=True):
+        h.update(_encode([sid, val]).encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _load_splits(rnd):
+    dataset = rnd.dataset_key
+    train_rows = list(rnd.data.training_rows())
+    if not train_rows:
+        x_tr = np.empty((0, 0), dtype=np.float64)
+        y_tr = np.empty(0, dtype=np.int64 if dataset == "A" else np.float64)
+        tr_ids, tr_meta = [], []
+        tr_sha = hashlib.sha256(b"").hexdigest()
+    else:
+        x_tr, y_tr, tr_ids, tr_meta = extract_dataset(dataset, train_rows, require_answer=True)
+        tr_sha = _split_sha256(getattr(rnd.data, "train_path", None), tr_ids, y_tr)
+
+    val_rows = list(rnd.data.validation_rows())
+    if not val_rows:
+        x_va = np.empty((0, 0), dtype=np.float64)
+        y_va = np.empty(0, dtype=np.int64 if dataset == "A" else np.float64)
+        va_ids, va_meta = [], []
+        va_sha = hashlib.sha256(b"").hexdigest()
+    else:
+        x_va, y_va, va_ids, va_meta = extract_dataset(dataset, val_rows, require_answer=True)
+        va_sha = _split_sha256(getattr(rnd.data, "validation_path", None), va_ids, y_va)
+
+    if tr_ids and va_ids and not set(tr_ids).isdisjoint(va_ids):
+        raise ValueError("official train and validation IDs overlap")
+
+    if dataset == "A":
+        tr_support = {CLASSES[i]: int(np.sum(y_tr == i)) for i in range(len(CLASSES))}
+        va_support = {CLASSES[i]: int(np.sum(y_va == i)) for i in range(len(CLASSES))}
+    else:
+        tr_support = {"rows": len(tr_ids)}
+        va_support = {"rows": len(va_ids)}
+
+    va_entity_count, va_known_entities, va_missing, _ = _entity_stats(va_meta, dataset)
+    _, _, _, tr_signatures = _entity_stats(tr_meta, dataset)
+
+    training_info = {
+        "sha256": tr_sha,
+        "rows": len(tr_ids),
+        "support": tr_support,
+        "released_entity_signatures": tr_signatures,
+    }
+    selection_info = {
+        "sha256": va_sha,
+        "rows": len(va_ids),
+        "support": va_support,
+        "entity_count": va_entity_count,
+        "known_entities": va_known_entities,
+        "missing_entity_rows": va_missing,
+    }
+    return x_tr, y_tr, tr_meta, training_info, x_va, y_va, va_meta, selection_info
+
+
+def _is_hex64(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _restore_history_experiments(rnd, history):
+    records = []
+    for entry in history:
+        configuration = entry.get("configuration")
+        iteration = configuration.get("iteration") if isinstance(configuration, dict) else None
+        if not isinstance(iteration, dict) or iteration.get("status") != "measured":
+            continue
+        experiment = iteration.get("candidate")
+        if not isinstance(experiment, dict) or not entry.get("selected_artifact_id"):
+            continue
+        index, candidate = experiment.get("round"), experiment.get("candidate_id")
+        if (
+            type(index) is not int
+            or not 0 < index < rnd.round_index
+            or not isinstance(candidate, str)
+            or not candidate
+            or entry["selected_artifact_id"] != experiment.get("selected_artifact_id")
+            or not primary_metric_valid(rnd.dataset_key, experiment.get("host_primary_metric"))
+            or any(not _is_hex64(experiment.get(k)) for k in ("parent_sha256", "candidate_sha256", "train_sha256", "validation_sha256"))
+            or experiment["parent_sha256"] == experiment["candidate_sha256"]
+        ):
+            continue
+        try:
+            _encode(experiment)
+        except (TypeError, ValueError):
+            continue
+        records.append(dict(experiment))
+    if (
+        len(records) > MAXIMUM_ATTEMPTS
+        or len({item["round"] for item in records}) != len(records)
+        or len({item["candidate_id"] for item in records}) != len(records)
+    ):
+        return []
+    records.sort(key=lambda item: item["round"])
+    for entry in records[:-1]:
+        entry.pop("released_entity_signatures", None)
+    return records
+
+
+def _iteration_progress(rnd, root, history):
+    directory = root / "iteration-state"
+    source = Path(rnd.state_path) if rnd.state_path else None
+    if source is not None and not source.exists() and not source.is_symlink():
+        directory.mkdir()
+    else:
+        directory = rnd.state_workspace(directory)
+    path = directory / ITERATION_STATE_FILE
+    run_id = rnd.frame.get("run_id")
+    expected = {"schema": 1, "dataset_key": rnd.dataset_key}
     if not path.exists():
-        if rnd.round_index != 1:
-            raise ValueError("prior experiment state missing")
-        return path, dict(expected, experiments=[])
+        records = _restore_history_experiments(rnd, history) if rnd.round_index > 1 else []
+        origin = "history" if records else "initial" if rnd.round_index == 1 else "missing"
+        state = dict(expected, run_id=run_id, experiments=records)
+        if rnd.round_index == 1:
+            state["baseline_artifact_id"] = rnd.parent.artifact_id
+        return path, state, origin
+
     if path.stat().st_size > 64 * 1024:
         raise ValueError("experiment state too large")
     state = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(state, dict) or any(state.get(key) != value for key, value in expected.items()):
         raise ValueError("experiment state belongs to a different run or task")
+    stored_run_id = state.get("run_id")
+    if run_id is not None and stored_run_id is not None and run_id != stored_run_id:
+        raise ValueError("experiment state belongs to a different run or task")
+    if run_id is not None:
+        state["run_id"] = run_id
     records = state.get("experiments")
     if not isinstance(records, list) or len(records) > MAXIMUM_ATTEMPTS:
         raise ValueError("invalid experiment state count")
@@ -266,49 +277,76 @@ def _iteration_progress(rnd, root):
             raise ValueError("invalid experiment state entry")
         index = record.get("round")
         candidate = record.get("candidate_id")
-        if (type(index) is not int or not previous_round < index < rnd.round_index
-                or not isinstance(candidate, str) or not candidate or candidate in candidate_ids
-                or not primary_metric_valid(rnd.dataset_key, record.get("host_primary_metric"))):
+        if (
+            type(index) is not int
+            or not previous_round < index < rnd.round_index
+            or not isinstance(candidate, str)
+            or not candidate
+            or candidate in candidate_ids
+            or not primary_metric_valid(rnd.dataset_key, record.get("host_primary_metric"))
+        ):
             raise ValueError("invalid experiment state identity or measurement")
         previous_round = index
         candidate_ids.add(candidate)
     _encode(state)
-    return path, state
-
-
-def _seen_recipes(attempts, parent_sha, train_sha):
-    return {tuple(record["action"][key] for key in ACTION_FIELDS) for record in attempts
-            if record.get("parent_sha256") == parent_sha and record.get("train_sha256") == train_sha}
-
-
-def _preferred_recipe(dataset, attempts, seen):
-    # Retain the low-rate recipe when the host supplies new training rows or a new parent.
-    # A gives its first two measured releases one pass before increasing the exposure.
-    epochs = 3 if dataset == "A" and len(attempts) >= 2 else 1
-    for recipe in ((epochs, 0.3, 128), *ALTERNATE_RECIPES[dataset]):
-        if recipe not in seen:
-            return dict(zip(ACTION_FIELDS, recipe))
-    return None
+    return path, state, "mounted"
 
 
 def _save_iterations(rnd, path, state):
-    path.write_text(_encode(state) + "\n", encoding="utf-8")
+    payload = (_encode(state) + "\n").encode("utf-8")
+    existing_bytes = sum(item.stat().st_size for item in path.parent.rglob("*") if item != path and item.is_file())
+    if len(payload) > 64 * 1024 or any(
+        len(payload) + existing_bytes > rnd.limits.get(key, 512 * 1024**2)
+        for key in ("state_bytes", "state_upload_bytes_per_round")
+    ):
+        return False
+    path.write_bytes(payload)
     rnd.save_state(path.parent)
+    return True
 
 
-def _finish_iteration(rnd, progress, status, reason, *, action=None, selection=None,
-                      experiment=None, change="保留当前检查点。"):
+def _finish(rnd, selection, reason, *, hypothesis="基于本地赛马与非劣保护门做出本轮决策。",
+            change="保留当前检查点。", configuration=None):
+    rnd.finish(
+        selected_artifact_id=selection,
+        hypothesis=hypothesis,
+        change_summary=change,
+        reason=reason,
+        configuration=configuration or {},
+        seed=SEED,
+        history_ids=list(rnd.history_ids),
+        model_call_ids=list(rnd.call_ids),
+    )
+
+
+def _finish_iteration(rnd, progress, status, reason, *, selection=None, experiment=None,
+                      hypothesis=None, change="保留当前检查点。", extra_config=None,
+                      force_save_state=False):
     path, state, report = progress
     if experiment is not None:
+        if state["experiments"]:
+            state["experiments"][-1].pop("released_entity_signatures", None)
         state["experiments"].append(experiment)
-    if experiment is not None or not path.exists():
-        _save_iterations(rnd, path, state)
+    if experiment is not None or not path.exists() or force_save_state:
+        can_save = rnd.limits.get("artifact_upload_protocol") == "chunked-v1" and (
+            path.exists() or not rnd.state_sha256
+        )
+        report["state_saved"] = can_save and _save_iterations(rnd, path, state)
     report.update(status=status, completed_attempts=len(state["experiments"]))
-    configuration = {key: action[key] for key in ACTION_FIELDS} if action is not None else {}
+    configuration = dict(extra_config or {})
     configuration["iteration"] = report
-    kwargs = {"hypothesis": action["hypothesis"]} if action is not None else {}
+    kwargs = {"hypothesis": hypothesis} if hypothesis else {}
     return _finish(rnd, selection or rnd.parent.artifact_id, reason, change=change,
                    configuration=configuration, **kwargs)
+
+
+def _model(rnd, instruction, context):
+    return rnd.model(
+        [{"role": "system", "content": instruction}, {"role": "user", "content": _encode(context)}],
+        max_tokens=min(1024, rnd.max_output_tokens),
+        temperature=0,
+        enable_thinking=False,
+    )
 
 
 def _host_primary(rnd, submitted):
@@ -319,249 +357,601 @@ def _host_primary(rnd, submitted):
     return primary if primary_metric_valid(rnd.dataset_key, primary) else None
 
 
-def _model_adopts(rnd, decision, parent_evidence, candidate_evidence, primary):
-    metric_name = CONTRACTS[rnd.dataset_key][1]
-    context = {"gate": decision["primary_reason"], "parent_public_metrics": parent_evidence["metrics"],
-               "candidate_public_metrics": candidate_evidence["metrics"],
-               "platform_candidate_metric": {metric_name: primary}}
-    if decision.get("mode") == "public_rows":
-        context["paired_public_panels"] = {"parent": parent_evidence["panels"], "candidate": candidate_evidence["panels"]}
-    reply = _model(rnd, 'Choose "keep" or "candidate". Return exactly {"selection":"keep"} or '
-                         '{"selection":"candidate"}. Adopt only if public validation supports it.', context)
-    try:
-        choice = json.loads(reply.text)
-    except ValueError:
-        return False
-    return choice == {"selection": "candidate"} and primary_gain_met(
-        rnd.dataset_key, parent_evidence["metrics"][metric_name], primary)
+def _resolve_baseline_floor_bundle(rnd, root, parent_bundle, identity, state):
+    if identity["is_plain_base_mlp"] and identity["sha256"] == BASELINES[rnd.dataset_key]:
+        return parent_bundle
+    if parent_bundle.base_mlp_bytes is not None:
+        if hashlib.sha256(parent_bundle.base_mlp_bytes).hexdigest() == BASELINES[rnd.dataset_key]:
+            return HybridBundle(
+                dataset_key=rnd.dataset_key,
+                task=CONTRACTS[rnd.dataset_key][0],
+                family="base_mlp_floor",
+                round_index=0,
+                base_mlp=parent_bundle.base_mlp,
+                components=[HybridComponent(name="base_mlp", family="base_mlp", weight=1.0)],
+                base_mlp_bytes=parent_bundle.base_mlp_bytes,
+                metadata={"format": "contest.cpu-mlp.v1"},
+            )
+    baseline_id = state.get("baseline_artifact_id")
+    if baseline_id and any(item.get("artifact_id") == baseline_id for item in getattr(rnd, "artifacts", ())):
+        floor_dir = root / "baseline-floor"
+        if not floor_dir.exists():
+            restored = rnd.restore_artifact(baseline_id, floor_dir)
+            return load_bundle(rnd.dataset_key, restored, baseline_dir=BASELINE_ROOT)
+    return HybridBundle(
+        dataset_key=rnd.dataset_key,
+        task=CONTRACTS[rnd.dataset_key][0],
+        family="base_mlp_floor",
+        round_index=0,
+        base_mlp=parent_bundle.base_mlp,
+        components=[HybridComponent(name="base_mlp", family="base_mlp", weight=1.0)],
+        base_mlp_bytes=parent_bundle.base_mlp_bytes,
+        metadata={"format": "contest.cpu-mlp.v1"},
+    )
 
 
-def _measure_iteration(rnd, candidate, trained, parent_evidence, candidate_evidence,
-                       action, training, progress, decision, timestamp):
-    _, state, report = progress
-    record = {"round": rnd.round_index, "parent_sha256": parent_evidence["checkpoint_sha256"],
-              "candidate_sha256": candidate_evidence["checkpoint_sha256"],
-              "train_sha256": training["sha256"], "training_rows": training["rows"],
-              "validation_sha256": parent_evidence["selection_sha256"],
-              "parent_steps": trained["initial_steps"], "candidate_steps": trained["final_steps"],
-              "action": {key: action[key] for key in ACTION_FIELDS},
-              "hypothesis": action["hypothesis"], "expected_evidence": action["expected_evidence"],
-              "parent_metrics": parent_evidence["metrics"], "candidate_metrics": candidate_evidence["metrics"]}
-    if decision.get("mode") == "public_rows" and "panels" in parent_evidence and "panels" in candidate_evidence:
-        record["paired_panels"] = {"parent": parent_evidence["panels"], "candidate": candidate_evidence["panels"]}
-    report.update(candidate=record, gate_reason=decision["primary_reason"], gate_mode=decision.get("mode", "frozen"),
-                  gate_config_sha256=decision["gate_config_sha256"])
-    if _remaining_wall(rnd, timestamp) < ITERATION_UPLOAD_RESERVE:
-        return _finish_iteration(rnd, progress, "budget_unavailable", "已完成本地配对测量，剩余时间不足以提交候选，保留父检查点。",
-                                 action=action, change="完成真实续训和本地配对测量。")
-    change = "从已核验父检查点续训并提交候选测量。"
-    report["status"] = "locally_measured"
-    submitted = rnd.submit_candidate(candidate.parent, hypothesis=action["hypothesis"], change_summary=change,
-                                     configuration=dict(record["action"], iteration=report), seed=SEED,
-                                     checkpoint_paths=["checkpoint.npz"], predict_argv=PREDICT_ARGV)
-    candidate_id = submitted["artifact_id"]
-    if any(item["candidate_id"] == candidate_id for item in state["experiments"]):
-        raise ValueError("candidate receipt already counted")
-    primary = _host_primary(rnd, submitted)
-    record.update(candidate_id=candidate_id, host_primary_metric=primary)
-    if primary is None:
-        return _finish_iteration(rnd, progress, "host_metric_unavailable", "已提交真实候选，平台回执缺少有效主指标，保留父检查点。",
-                                 action=action, change=change)
-
-    metric_name = CONTRACTS[rnd.dataset_key][1]
-    adopt = False
-    if decision["decision"] != "adopt_candidate":
-        reason = "平台已测量真实候选，原保护门要求保留父检查点。" + decision["primary_reason"]
-    elif not primary_gain_met(rnd.dataset_key, parent_evidence["metrics"][metric_name], primary):
-        reason = "平台已测量真实候选，公开主指标增益未达原门槛，保留父检查点。"
-    else:
-        adopt = _model_adopts(rnd, decision, parent_evidence, candidate_evidence, primary)
-        reason = ("平台测量和原保护门满足采用条件，模型回复选择候选。" if adopt else
-                  "平台已测量真实候选，模型回复未选择候选，保留父检查点。")
-    selected = candidate_id if adopt else rnd.parent.artifact_id
-    record["selected_artifact_id"] = selected
-    return _finish_iteration(rnd, progress, "measured", reason, action=action, selection=selected,
-                             experiment=record, change=change)
+def _clip_or_tiebreak_blend(dataset, alpha, cand_preds, parent_preds):
+    blended = alpha * cand_preds + (1.0 - alpha) * parent_preds
+    if dataset == "A":
+        blended = np.where(np.isfinite(blended) & (blended >= 0.0), blended, 0.0)
+        row_sums = blended.sum(axis=1, keepdims=True)
+        blended = np.where(row_sums > 0.0, blended / np.maximum(row_sums, 1e-12), 1.0 / 6.0)
+        for i in range(len(blended)):
+            row = blended[i]
+            winner = int(np.argmax(row))
+            top = float(row[winner])
+            if np.sum(row == top) > 1:
+                for j in range(len(row)):
+                    if j != winner and row[j] == top:
+                        row[j] = math.nextafter(top, 0.0)
+                row /= row.sum()
+        return blended
+    return np.maximum(0.0, blended)
 
 
-def _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action, *, progress=None):
-    current = rnd.parent.artifact_id
-    configuration = {key: action[key] for key in ACTION_FIELDS}
-    row_fallback = rnd.dataset_key in ENTITY_FIELDS and "entity_count" in selection and selection["entity_count"] is None
-    train_limits = {"wall_cap": ITERATION_WALL_CAP} if progress is not None or row_fallback else {}
-    trained = _train_candidate(rnd, parent, identity, training, selection, action, timestamp, root, **train_limits)
-    if trained is None or trained["status"] != "completed":
-        print("industrial outcome:", None if trained is None else trained["error"], file=sys.stderr)
-        if progress is not None:
-            if trained is None or trained["status"] == "budget_exceeded":
-                return _finish_iteration(rnd, progress, "budget_unavailable", "本轮续训预算不足，保留父检查点。", action=action)
-            return _finish_iteration(rnd, progress, "training_failed", "续训或检查点校验失败，保留父检查点。", action=action)
-        return _finish(rnd, current, "训练时间不足，或训练与检查点校验未通过。",
-                       hypothesis=action["hypothesis"], configuration=configuration)
+def _evaluate_and_refine_candidates(
+    dataset,
+    parent_bundle,
+    parent_preds,
+    parent_eval,
+    baseline_eval,
+    raw_candidates,
+    y_val,
+    entity_count,
+):
+    evaluated = []
+    seen_ids = set()
+    for cand in raw_candidates:
+        cid = cand["candidate_id"]
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        ev = compute_validation_metrics(dataset, cand["val_preds"], y_val)
+        decision = v12_gate(
+            dataset, parent_eval, ev, entity_count=entity_count, baseline_eval=baseline_eval
+        )
+        evaluated.append({**cand, "eval": ev, "gate": decision})
 
-    candidate = Path(trained["checkpoint_path"])
-    try:
-        parent_evidence = _public_evidence(rnd.dataset_key, parent, selection)
-        candidate_evidence = _public_evidence(rnd.dataset_key, candidate, selection)
-    except (OSError, ValueError, OverflowError) as error:
-        print("public validation failed:", type(error).__name__, file=sys.stderr)
-        if progress is not None:
-            return _finish_iteration(rnd, progress, "public_measurement_failed", "续训已完成，公开配对指标无法核验，保留父检查点。",
-                                     action=action, change="完成真实续训。")
-        return _finish(rnd, current, "公开验证证据无法核验，保留父模型。",
-                       hypothesis=action["hypothesis"], configuration=configuration)
-    checks = {
-        "artifact_valid": True, "data_legal": True, "selection_legal": True, "budget_ok": True,
+    # Fast in-memory convex-blend refinement on the top raw candidates if needed
+    # (rescues candidates that gained primary metric but narrowly missed a protection guard).
+    primary_key = "macro_f1" if dataset == "A" else "rmse"
+    parent_primary = parent_eval["metrics"][primary_key]
+    eligible = [c for c in evaluated if c["gate"]["decision"] == "adopt_candidate"]
+    best_eligible = (
+        min(eligible, key=lambda c: candidate_rank_key(dataset, c)) if eligible else None
+    )
+
+    improving_raw = [
+        c for c in evaluated
+        if c.get("family") != "ensemble" or not str(c["candidate_id"]).endswith(("_70", "_50"))
+    ]
+    improving_raw = [
+        c for c in improving_raw
+        if net_primary_gain(dataset, parent_primary, c["eval"]["metrics"][primary_key])
+    ]
+    improving_raw.sort(key=lambda c: candidate_rank_key(dataset, c))
+
+    for base_cand in improving_raw[:3]:
+        for alpha in BLEND_REFINEMENT_ALPHAS:
+            cid = f"{base_cand['candidate_id']}_p{int(round(alpha * 100))}"
+            if cid in seen_ids:
+                continue
+            blend_preds = _clip_or_tiebreak_blend(dataset, alpha, base_cand["val_preds"], parent_preds)
+            ev = compute_validation_metrics(dataset, blend_preds, y_val)
+            decision = v12_gate(
+                dataset, parent_eval, ev, entity_count=entity_count, baseline_eval=baseline_eval
+            )
+            if decision["decision"] != "adopt_candidate":
+                continue
+            cand_entry_preview = {"candidate_id": cid, "eval": ev}
+            should_materialize = (
+                best_eligible is None
+                or candidate_rank_key(dataset, cand_entry_preview) < candidate_rank_key(dataset, best_eligible)
+            )
+            if should_materialize:
+                seen_ids.add(cid)
+                blended_bundle = blend_bundles(
+                    base_cand["model_obj"], parent_bundle, alpha, candidate_id=cid
+                )
+                entry = {
+                    "candidate_id": cid,
+                    "family": "ensemble",
+                    "params": {"base": base_cand["candidate_id"], "alpha": alpha, "anchor": "parent"},
+                    "val_preds": blend_preds,
+                    "train_wall_s": 0.001,
+                    "model_obj": blended_bundle,
+                    "eval": ev,
+                    "gate": decision,
+                }
+                evaluated.append(entry)
+                best_eligible = entry
+                break
+
+    evaluated.sort(key=lambda c: candidate_rank_key(dataset, c))
+    return evaluated
+
+
+def _parent_drift_vs_train(parent_bundle, x_val):
+    mean = getattr(parent_bundle.base_mlp, "mean", None)
+    scale = getattr(parent_bundle.base_mlp, "scale", None)
+    if mean is None or scale is None or len(mean) != x_val.shape[1]:
+        return None
+    z = np.abs(x_val.mean(axis=0) - mean) / np.maximum(scale, 1e-12)
+    return {
+        "mean_abs_z_vs_base_scaler": round(float(np.mean(z)), 4),
+        "max_abs_z_vs_base_scaler": round(float(np.max(z)), 4),
     }
-    if row_fallback:
-        decision = public_regression_gate(rnd.dataset_key, parent_evidence, candidate_evidence, checks)
-    else:
-        decision = gate(rnd.dataset_key, parent_evidence, candidate_evidence, checks, POLICY)
-    if progress is not None:
-        return _measure_iteration(rnd, candidate, trained, parent_evidence, candidate_evidence,
-                                  action, training, progress, decision, timestamp)
-    if decision["decision"] != "adopt_candidate":
-        if decision.get("mode") == "public_rows":
-            configuration.update(gate_mode="public_rows", gate_reason=decision["primary_reason"],
-                                 gate_config_sha256=decision["gate_config_sha256"])
-        return _finish(rnd, current, "公开验证保护门要求保留父模型。" + decision["primary_reason"],
-                       hypothesis=action["hypothesis"], configuration=configuration)
-
-    change = "从已核验父检查点继续相同 CPU 模型训练，保持 Adam 状态、归一化和随机种子。"
-    if decision.get("mode") == "public_rows":
-        configuration.update(gate_mode="public_rows", gate_config_sha256=decision["gate_config_sha256"])
-        configuration["paired_public_panels"] = {"parent": parent_evidence["panels"], "candidate": candidate_evidence["panels"]}
-    submitted = rnd.submit_candidate(candidate.parent, hypothesis=action["hypothesis"],
-                                     change_summary=change, configuration=configuration, seed=SEED,
-                                     checkpoint_paths=["checkpoint.npz"], predict_argv=PREDICT_ARGV)
-    primary = _host_primary(rnd, submitted)
-    if primary is None:
-        return _finish(rnd, current, "候选已提交测量，回执未提供可用于比较的主指标。",
-                       hypothesis=action["hypothesis"], configuration=configuration)
-
-    if not _model_adopts(rnd, decision, parent_evidence, candidate_evidence, primary):
-        return _finish(rnd, current, "最终模型回执或平台公开主指标未满足候选采用条件。",
-                       hypothesis=action["hypothesis"], configuration=configuration)
-    return _finish(rnd, submitted["artifact_id"], "平台公开主指标和本地保护门均满足阈值，模型回复选择候选。",
-                   hypothesis=action["hypothesis"], change=change, configuration=configuration)
 
 
-def _iteration_round(rnd, root, timestamp, parent, identity, training, selection, context, progress):
-    _, state, _ = progress
-    attempts = state["experiments"]
-    required = len(attempts) < MINIMUM_ATTEMPTS
-    seen = _seen_recipes(attempts, identity["sha256"], training["sha256"])
-    recipe = _preferred_recipe(rnd.dataset_key, attempts, seen)
-    if not training["rows"]:
-        skip = ("empty_training", "公开训练集为空，保留父检查点。")
-    elif selection["rows"] < POLICY["minimum_rows"]:
-        skip = ("insufficient_validation", "公开验证不足 30 行，保留父检查点。")
-    elif not required and not context["protection_coverage_available"]:
-        skip = ("quota_met", "三次续训测量已完成，公开验证保护覆盖不足，保留父检查点。")
-    elif len(attempts) >= MAXIMUM_ATTEMPTS:
-        skip = ("schedule_complete", "已完成本数据集的续训实验计划，保留当前检查点。")
-    elif _remaining_wall(rnd, timestamp) < 35:
-        skip = ("budget_unavailable", "本轮续训预算不足，保留父检查点。")
-    elif recipe is None:
-        skip = ("recipes_exhausted", "本父检查点与训练投影的推荐配方均已测量，保留父检查点。")
-    else:
-        skip = None
+def _compact_metrics_for_prompt(dataset, ev):
+    m = ev["metrics"]
+    if dataset == "A":
+        return {
+            "macro_f1": round(float(m["macro_f1"]), 5),
+            "accuracy": round(float(m["accuracy"]), 5),
+            "class_f1": {k: round(float(v), 4) for k, v in m["class_f1"].items()},
+            "diagnostics": ev.get("diagnostics"),
+        }
+    out = {
+        "rmse": round(float(m["rmse"]), 3),
+        "mae": round(float(m["mae"]), 3),
+    }
+    if dataset == "C":
+        out.update(
+            positive_error_p95=round(float(m["positive_error_p95"]), 2),
+            overestimate_rate=round(float(m["overestimate_rate"]), 4),
+            nasa_mean=round(float(m["nasa_mean"]), 1),
+            low_rul_rows=m.get("low_rul_rows"),
+            low_rul_positive_error_p95=(
+                round(float(m["low_rul_positive_error_p95"]), 2)
+                if m.get("low_rul_positive_error_p95") is not None else None
+            ),
+        )
+    if ev.get("diagnostics"):
+        out["diagnostics"] = ev["diagnostics"]
+    return out
 
-    if skip is not None:
-        _model(rnd, SYSTEM + " Only keep is authorized for this round.", dict(context, iteration_stop=skip[0]))
-        return _finish_iteration(rnd, progress, *skip)
 
-    context["iteration_plan"] = {"number": len(attempts) + 1, "target": MINIMUM_ATTEMPTS,
-                                 "required": required, "preferred_action": recipe,
-                                 "already_measured_on_this_parent_and_release": [dict(zip(ACTION_FIELDS, item))
-                                                                                for item in sorted(seen)]}
-    reply = _model(rnd, SYSTEM + " Prefer iteration_plan.preferred_action. For a required experiment, "
-                   "use exactly that action with a testable hypothesis unless a concrete blocker requires keep. "
-                   "For an optional experiment, you may choose another allowed, unmeasured action or keep. "
-                   "When previous_experiment exists, cite its exact candidate_id in hypothesis or expected_evidence. "
-                   "The same recipe on a new release or a new parent is a new experiment. If protection coverage "
-                   "is unavailable, a measured candidate cannot replace the parent.", context)
-    try:
-        action = validate_action(reply.text, rnd.dataset_key)
-    except ValueError:
-        return _finish_iteration(rnd, progress, "invalid_model_action", "训练师动作无效，保留父检查点。")
-    if action["kind"] == "keep":
-        return _finish_iteration(rnd, progress, "model_kept", "训练师选择保留父检查点。" + action["stop_reason"])
-    if required and any(action[key] != value for key, value in recipe.items()):
-        return _finish_iteration(rnd, progress, "invalid_model_action", "训练师动作超出本次限额参数，保留父检查点。")
-    if tuple(action[key] for key in ACTION_FIELDS) in seen:
-        return _finish_iteration(rnd, progress, "duplicate_experiment", "本配方已在同一父检查点和训练投影测量，保留父检查点。")
-    if attempts and not any(attempts[-1]["candidate_id"] in action[key] for key in ("hypothesis", "expected_evidence")):
-        return _finish_iteration(rnd, progress, "invalid_model_action", "实验提案未引用前次候选，保留父检查点。")
-    return _consider_candidate(rnd, root, timestamp, parent, identity, training, selection, action,
-                               progress=progress)
+def _single_skip_round(rnd, progress, skip_code, skip_reason, context_extra=None):
+    prompt_ctx = {
+        "task_id": rnd.dataset_key,
+        "round": rnd.round_index,
+        "iteration_stop": skip_code,
+        "allowed_candidate_ids": [],
+        "candidate_table": [],
+        "evidence_refs": [],
+    }
+    if context_extra:
+        prompt_ctx.update(context_extra)
+    _model(rnd, CANDIDATE_SYSTEM + ' Only "keep" is authorized in this round.', prompt_ctx)
+    return _finish_iteration(rnd, progress, skip_code, skip_reason)
 
 
 def train(rnd):
-    """Read one official round, gate one constrained proposal, and finish once."""
+    """Run one V12 round: local hybrid race, non-inferior gating, single 27B call, selective upload."""
     timestamp = time.monotonic()
     task, metric, direction = CONTRACTS[rnd.dataset_key]
-    if rnd.task.get("task") != task or rnd.task.get("metric", metric) != metric or rnd.task.get("metric_direction", direction) != direction:
+    if (
+        rnd.task.get("task") != task
+        or rnd.task.get("metric", metric) != metric
+        or rnd.task.get("metric_direction", direction) != direction
+    ):
         raise ValueError("task contract does not match the frozen industrial profile")
-    parent, identity = _parent(rnd)
+
+    parent_dir, parent_bundle, identity = _parent(rnd)
     history = rnd.history()
+
     with tempfile.TemporaryDirectory(prefix="contest-round-", dir=WORKSPACE) as directory:
         root = Path(directory)
-        training, train_ids, train_support = _projection(rnd.data.training_rows(), root / "train.jsonl", rnd.dataset_key)
-        selection, selection_ids, selection_support = _projection(
-            rnd.data.validation_rows(), root / "validation.jsonl", rnd.dataset_key, validation=True)
-        if not train_ids.isdisjoint(selection_ids):
-            raise ValueError("official train and validation IDs overlap")
-        path, state = _iteration_progress(rnd, root)
+        x_tr, y_tr, tr_meta, training, x_va, y_va, va_meta, selection = _load_splits(rnd)
+        path, state, state_source = _iteration_progress(rnd, root, history)
         attempts = state["experiments"]
-        progress = (path, state, {"target_attempts": MINIMUM_ATTEMPTS, "completed_attempts": len(attempts),
-                                  "training_rows": training["rows"], "validation_rows": selection["rows"],
-                                  "validation_entity_count": selection["known_entities"],
-                                  "validation_missing_entity_rows": selection["missing_entity_rows"],
-                                  "validation_sha256": selection["sha256"],
-                                  "previous_candidate_id": attempts[-1]["candidate_id"] if attempts else None})
+        progress = (
+            path,
+            state,
+            {
+                "target_attempts": MINIMUM_ATTEMPTS,
+                "completed_attempts": len(attempts),
+                "state_source": state_source,
+                "training_rows": training["rows"],
+                "validation_rows": selection["rows"],
+                "validation_entity_count": selection["known_entities"],
+                "validation_missing_entity_rows": selection["missing_entity_rows"],
+                "validation_sha256": selection["sha256"],
+                "previous_candidate_id": attempts[-1]["candidate_id"] if attempts else None,
+            },
+        )
+
         if task == "classification":
-            coverage = all(selection_support.get(label, 0) >= POLICY["minimum_class_support"] for label in CLASSES)
+            coverage = all(
+                selection["support"].get(label, 0) >= POLICY["minimum_class_support"] for label in CLASSES
+            )
         else:
             entities = selection["entity_count"]
-            # Missing entities use independent row-level evidence. A known low entity count remains insufficient.
             if entities is None:
-                coverage = selection["rows"] >= PUBLIC_REGRESSION_MIN_ROWS
+                coverage = selection["rows"] >= 64
             else:
                 coverage = selection["rows"] >= POLICY["minimum_rows"] and entities >= POLICY["minimum_devices"]
-        context = {"task_id": rnd.dataset_key, "task": task, "primary_metric": metric, "round": rnd.round_index,
-                   "parent_epochs": identity["epochs"], "parent_steps": identity["steps"],
-                   "released_train_rows": training["rows"], "public_validation_rows": selection["rows"],
-                   "training_class_support": train_support, "validation_class_support": selection_support,
-                   "validation_entity_count": selection["entity_count"],
-                   "protection_coverage_available": coverage,
-                   "history_count": len(history), "recent_history_ids": [item["id"] for item in history[-5:]],
-                   "previous_experiment": attempts[-1] if attempts else None}
-        if task == "regression" and selection["entity_count"] is None:
-            context["protection_scope"] = "same public validation rows, paired odd/even panels, no entity inference"
-        return _iteration_round(rnd, root, timestamp, parent, identity, training, selection, context, progress)
+
+        if rnd.limits.get("artifact_upload_protocol") != "chunked-v1":
+            return _single_skip_round(rnd, progress, "upload_unavailable", "宿主未声明分块上传能力，保留父检查点。")
+        if training["rows"] == 0:
+            return _single_skip_round(rnd, progress, "empty_training", "公开训练集为空，保留父检查点。")
+        if selection["rows"] < POLICY["minimum_rows"]:
+            return _single_skip_round(rnd, progress, "insufficient_validation", "公开验证不足 30 行，保留父检查点。")
+        if _remaining_wall(rnd, timestamp) < 20:
+            return _single_skip_round(rnd, progress, "budget_unavailable", "本轮剩余时间不足，保留父检查点。")
+
+        baseline_bundle = _resolve_baseline_floor_bundle(rnd, root, parent_bundle, identity, state)
+        parent_preds = predict_batch(parent_bundle, x_va)
+        parent_eval = compute_validation_metrics(
+            rnd.dataset_key, parent_preds, y_va, x_val=x_va, include_diagnostics=True
+        )
+        if baseline_bundle is parent_bundle:
+            baseline_eval = parent_eval
+        else:
+            baseline_preds = predict_batch(baseline_bundle, x_va)
+            baseline_eval = compute_validation_metrics(rnd.dataset_key, baseline_preds, y_va)
+
+        remaining_now = _remaining_wall(rnd, timestamp)
+        race_budget = min(RACE_CPU_BUDGET_MAX, max(RACE_CPU_BUDGET_MIN, remaining_now * 0.15))
+
+        last_race = state.get("last_race") or {}
+        same_parent_and_data = (
+            len(attempts) >= MINIMUM_ATTEMPTS
+            and last_race.get("result_bundle_sha256") == identity["bundle_sha256"]
+            and last_race.get("train_sha256") == training["sha256"]
+            and last_race.get("validation_sha256") == selection["sha256"]
+        )
+        small_large_dataset_delta = (
+            len(attempts) >= MINIMUM_ATTEMPTS
+            and not identity["is_plain_base_mlp"]
+            and training["rows"] >= 50_000
+            and rnd.round_index < MAXIMUM_ATTEMPTS
+            and last_race.get("train_rows", 0) > 0
+            and last_race.get("validation_rows", 0) > 0
+            and training["rows"] < last_race["train_rows"] * 1.15
+            and selection["rows"] < last_race["validation_rows"] * 1.15
+        )
+        skip_race = same_parent_and_data or small_large_dataset_delta
+
+        t_race_start = time.monotonic()
+        if skip_race:
+            evaluated = []
+        else:
+            raw_candidates = race_candidates(
+                rnd.dataset_key,
+                rnd.round_index,
+                parent_bundle,
+                x_tr,
+                y_tr,
+                tr_meta,
+                x_va,
+                y_va,
+                va_meta,
+                cpu_budget_s=race_budget,
+                seed=SEED,
+            )
+            evaluated = _evaluate_and_refine_candidates(
+                rnd.dataset_key,
+                parent_bundle,
+                parent_preds,
+                parent_eval,
+                baseline_eval,
+                raw_candidates,
+                y_va,
+                selection["entity_count"],
+            )
+        race_wall_s = round(time.monotonic() - t_race_start, 3)
+
+        eligible = [c for c in evaluated if c["gate"]["decision"] == "adopt_candidate"]
+        quota_probe = False
+        if not eligible and len(attempts) < MINIMUM_ATTEMPTS and evaluated:
+            tried_race_ids = {item.get("race_candidate_id") for item in attempts if item.get("race_candidate_id")}
+            fresh = [c for c in evaluated if c["candidate_id"] not in tried_race_ids] or evaluated
+            promising = [
+                c for c in fresh
+                if net_primary_gain(rnd.dataset_key, parent_eval["metrics"][metric], c["eval"]["metrics"][metric])
+                and meets_baseline_floor(rnd.dataset_key, c["eval"]["metrics"], baseline_eval["metrics"])
+            ]
+            if not promising:
+                promising = [
+                    c for c in fresh
+                    if net_primary_gain(rnd.dataset_key, baseline_eval["metrics"][metric], c["eval"]["metrics"][metric])
+                ]
+            if promising:
+                eligible = [promising[0]]
+                quota_probe = True
+
+        best_eligible = eligible[0] if eligible else None
+        allowed_ids = [c["candidate_id"] for c in eligible[:5]]
+        fallback_id = best_eligible["candidate_id"] if best_eligible is not None else "keep"
+
+        if not skip_race:
+            state["last_race"] = {
+                "result_bundle_sha256": identity["bundle_sha256"],
+                "train_sha256": training["sha256"],
+                "train_rows": training["rows"],
+                "validation_sha256": selection["sha256"],
+                "validation_rows": selection["rows"],
+            }
+
+        evidence_refs = ["current_release"]
+        previous = compact_experiment(attempts[-1] if attempts else None)
+        if previous is not None:
+            evidence_refs.append(previous["candidate_id"])
+
+        drift = feature_drift_summary(x_tr, x_va)
+        base_drift = _parent_drift_vs_train(parent_bundle, x_va)
+        if base_drift is not None:
+            drift.update(base_drift)
+
+        prompt_context = {
+            "task_id": rnd.dataset_key,
+            "task": task,
+            "primary_metric": metric,
+            "round": rnd.round_index,
+            "parent_family": parent_bundle.family,
+            "released_train_rows": training["rows"],
+            "public_validation_rows": selection["rows"],
+            "protection_coverage_available": coverage,
+            "candidates_retrained_on_current_release": True,
+            "measurement_quota": {
+                "measured_attempts": len(attempts),
+                "minimum_required": MINIMUM_ATTEMPTS,
+                "quota_probe_required": quota_probe,
+            },
+            "feature_drift": drift,
+            "parent_diagnostics": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
+            "baseline_floor": {
+                metric: round(float(baseline_eval["metrics"][metric]), 5 if rnd.dataset_key == "A" else 3)
+            },
+            "previous_experiment": previous,
+            "candidate_table": compact_candidate_table(rnd.dataset_key, parent_eval, evaluated, max_rows=8),
+            "allowed_candidate_ids": allowed_ids,
+            "preferred_candidate_id": fallback_id,
+            "evidence_refs": evidence_refs,
+            "race_wall_seconds": race_wall_s,
+            "remaining_wall_seconds": round(_remaining_wall(rnd, timestamp), 2),
+        }
+        if rnd.dataset_key == "A":
+            prompt_context["training_class_support"] = training["support"]
+            prompt_context["validation_class_support"] = selection["support"]
+
+        reply = _model(rnd, CANDIDATE_SYSTEM, prompt_context)
+        choice = parse_candidate_choice_with_fallback(
+            reply.text, allowed_ids, evidence_refs, fallback_id=fallback_id
+        )
+
+        if choice["kind"] == "keep" or best_eligible is None:
+            status = "no_improving_candidate" if best_eligible is None else "model_kept"
+            reason = (
+                "本地多候选赛马未发现满足非劣保护且净提升的新候选，跳过宿主上传以节省预算。"
+                if best_eligible is None
+                else f"模型选择保留父检查点：{choice['hypothesis']}"
+            )
+            return _finish_iteration(
+                rnd,
+                progress,
+                status,
+                reason,
+                hypothesis=choice["hypothesis"],
+                force_save_state=not skip_race,
+                extra_config={
+                    "v12_race": {
+                        "candidates_raced": len(evaluated),
+                        "eligible_count": len(eligible),
+                        "race_wall_seconds": race_wall_s,
+                        "fallback_used": choice["fallback_used"],
+                    }
+                },
+            )
+
+        chosen_cand = next(c for c in eligible if c["candidate_id"] == choice["candidate_id"])
+        cand_dir = root / "candidate"
+        checkpoint_paths = save_bundle(chosen_cand["model_obj"], cand_dir)
+        cand_bundle_sha = bundle_sha256(cand_dir, checkpoint_paths)
+
+        if cand_bundle_sha == identity["bundle_sha256"]:
+            return _finish_iteration(
+                rnd,
+                progress,
+                "no_improving_candidate",
+                "候选产物与当前父检查点字节一致，跳过重复上传。",
+                hypothesis=choice["hypothesis"],
+            )
+
+        remaining = _remaining_wall(rnd, timestamp)
+        progress[2]["remaining_wall_seconds_before_upload"] = round(remaining, 3)
+        if remaining < ITERATION_UPLOAD_RESERVE:
+            return _finish_iteration(
+                rnd,
+                progress,
+                "budget_unavailable",
+                "已完成本地赛马与策略选择，剩余时间不足以提交候选，保留父检查点。",
+                hypothesis=choice["hypothesis"],
+            )
+
+        cand_eval = chosen_cand["eval"]
+        report_payload = {
+            "schema_version": 2,
+            "task_id": rnd.dataset_key,
+            "round": rnd.round_index,
+            "candidate_id": chosen_cand["candidate_id"],
+            "family": chosen_cand["family"],
+            "params": chosen_cand.get("params", {}),
+            "checkpoint_paths": checkpoint_paths,
+            "parent_bundle_sha256": identity["bundle_sha256"],
+            "candidate_bundle_sha256": cand_bundle_sha,
+            "train_sha256": training["sha256"],
+            "validation_sha256": selection["sha256"],
+            "train_rows": training["rows"],
+            "validation_rows": selection["rows"],
+            "validation_after": cand_eval["metrics"],
+            "race_wall_seconds": race_wall_s,
+        }
+        (cand_dir / "training.json").write_text(_encode(report_payload) + "\n", encoding="utf-8")
+
+        change_summary = (
+            f"V12本地赛马选出 {chosen_cand['candidate_id']} ({chosen_cand['family']})，"
+            f"通过非劣保护门并相对父模型取得净增益。"
+        )
+        record = {
+            "round": rnd.round_index,
+            "candidate_id": chosen_cand["candidate_id"],
+            "family": chosen_cand["family"],
+            "recipe_id": chosen_cand["candidate_id"],
+            "parent_sha256": identity["bundle_sha256"],
+            "candidate_sha256": cand_bundle_sha,
+            "checkpoint_paths": checkpoint_paths,
+            "train_sha256": training["sha256"],
+            "training_rows": training["rows"],
+            "validation_sha256": selection["sha256"],
+            "hypothesis": choice["hypothesis"],
+            "expected_evidence": choice["expected_evidence"],
+            "evidence_refs": choice["evidence_refs"],
+            "parent_metrics": parent_eval["metrics"],
+            "candidate_metrics": cand_eval["metrics"],
+            "gate_reason": chosen_cand["gate"]["primary_reason"],
+            "cost": {"wall_seconds": round(time.monotonic() - timestamp, 3), "race_wall_seconds": race_wall_s},
+            "fallback_used": choice["fallback_used"],
+        }
+        if training.get("released_entity_signatures"):
+            record["released_entity_signatures"] = training["released_entity_signatures"]
+        if parent_eval.get("panels") and cand_eval.get("panels"):
+            record["paired_panels"] = {"parent": parent_eval["panels"], "candidate": cand_eval["panels"]}
+
+        progress[2].update(
+            candidate=record,
+            gate_reason=chosen_cand["gate"]["primary_reason"],
+            gate_mode=chosen_cand["gate"]["mode"],
+            gate_config_sha256=V12_GATE_SHA256,
+            status="locally_measured",
+        )
+        submit_config = {
+            "candidate_id": chosen_cand["candidate_id"],
+            "family": chosen_cand["family"],
+            "checkpoint_paths": checkpoint_paths,
+            "iteration": progress[2],
+        }
+        submitted = rnd.submit_candidate(
+            cand_dir,
+            hypothesis=choice["hypothesis"],
+            change_summary=change_summary,
+            configuration=submit_config,
+            seed=SEED,
+            checkpoint_paths=checkpoint_paths,
+            predict_argv=PREDICT_ARGV,
+        )
+        artifact_id = submitted["artifact_id"]
+        if artifact_id == rnd.parent.artifact_id or any(
+            item.get("candidate_id") == artifact_id for item in attempts
+        ):
+            return _finish_iteration(
+                rnd,
+                progress,
+                "candidate_receipt_conflict",
+                "候选回执与已有产物标识冲突，保留父检查点。",
+                hypothesis=choice["hypothesis"],
+                change=change_summary,
+            )
+
+        host_primary = _host_primary(rnd, submitted)
+        record.update(candidate_id=artifact_id, race_candidate_id=chosen_cand["candidate_id"], host_primary_metric=host_primary)
+        if host_primary is None:
+            return _finish_iteration(
+                rnd,
+                progress,
+                "host_metric_unavailable",
+                "已提交真实候选，平台回执缺少有效主指标，保留父检查点。",
+                hypothesis=choice["hypothesis"],
+                change=change_summary,
+            )
+
+        parent_primary = parent_eval["metrics"][metric]
+        host_gain = net_primary_gain(rnd.dataset_key, parent_primary, host_primary)
+        host_floor_ok = meets_baseline_floor(
+            rnd.dataset_key, {metric: host_primary}, baseline_eval["metrics"]
+        )
+        local_gate_ok = chosen_cand["gate"]["decision"] == "adopt_candidate"
+        adopt = host_gain and host_floor_ok and local_gate_ok
+        record["gate_passed"] = adopt
+        if not adopt:
+            if not local_gate_ok:
+                record["gate_reason"] = chosen_cand["gate"]["primary_reason"]
+            else:
+                record["gate_reason"] = "host_no_net_gain" if not host_gain else "host_below_baseline_floor"
+            reason = "已提交本地最优候选测量，未同时满足保护门与宿主净提升，保留父检查点。"
+            selected = rnd.parent.artifact_id
+        else:
+            reason = "本地多候选赛马与非劣保护门通过，宿主回执确认主指标净提升，采用新候选。"
+            selected = artifact_id
+        record["selected_artifact_id"] = selected
+        if adopt and not skip_race:
+            state["last_race"]["result_bundle_sha256"] = cand_bundle_sha
+
+        return _finish_iteration(
+            rnd,
+            progress,
+            "measured",
+            reason,
+            selection=selected,
+            experiment=record,
+            hypothesis=choice["hypothesis"],
+            change=change_summary,
+            extra_config={
+                "race_candidate_id": chosen_cand["candidate_id"],
+                "family": chosen_cand["family"],
+                "fallback_used": choice["fallback_used"],
+            },
+        )
 
 
-@lru_cache(maxsize=1)
-def _prediction_model(checkpoint, expected_dataset):
-    if expected_dataset is None:
-        with np.load(checkpoint, allow_pickle=False) as data:
-            expected_dataset = json.loads(str(data["metadata"]))["profile"]
-    if expected_dataset not in PACKS:
-        raise ValueError("checkpoint profile is unsupported")
-    inspect(checkpoint, expected_dataset)
-    return expected_dataset, _baseline(expected_dataset)[0].load(checkpoint)
-
-
-def predict(sample, model_dir):
-    """Return one SDK-shaped prediction from the mounted selected checkpoint."""
-    root = Path(model_dir).resolve(strict=True)
-    relative_or_absolute = Path(os.environ.get("CONTEST_ARTIFACT_PATH", "checkpoint.npz"))
+@lru_cache(maxsize=4)
+def _prediction_bundle(model_dir_str, artifact_env, expected_dataset):
+    root = Path(model_dir_str).resolve(strict=True)
+    relative_or_absolute = Path(artifact_env or BASE_CHECKPOINT_FILENAME)
     candidate = root / relative_or_absolute
     checkpoint = candidate.resolve(strict=True)
     if candidate.is_symlink() or not checkpoint.is_relative_to(root) or not checkpoint.is_file():
         raise ValueError("selected checkpoint is outside the model mount or not a regular file")
-    dataset, model = _prediction_model(checkpoint, sample.dataset_key)
-    if sample.task != CONTRACTS[dataset][0]:
+    hybrid_candidate = root / HYBRID_MODEL_FILENAME
+    if hybrid_candidate.exists() or hybrid_candidate.is_symlink():
+        hybrid_resolved = hybrid_candidate.resolve(strict=True)
+        if hybrid_candidate.is_symlink() or not hybrid_resolved.is_relative_to(root) or not hybrid_resolved.is_file():
+            raise ValueError("hybrid model artifact is outside the model mount or not a regular file")
+    target = root if (root / BASE_CHECKPOINT_FILENAME).is_file() else checkpoint
+    return load_bundle(expected_dataset, target, baseline_dir=BASELINE_ROOT)
+
+
+def predict(sample, model_dir):
+    """Return one SDK-shaped prediction from the mounted selected artifact."""
+    root = Path(model_dir).resolve(strict=True)
+    bundle = _prediction_bundle(
+        str(root),
+        os.environ.get("CONTEST_ARTIFACT_PATH", BASE_CHECKPOINT_FILENAME),
+        sample.dataset_key,
+    )
+    if sample.task != bundle.task:
         raise ValueError("sample task does not match the selected checkpoint")
-    return _model_payload(dataset, model, sample.inputs)
+    return predict_one(bundle, sample.inputs)
