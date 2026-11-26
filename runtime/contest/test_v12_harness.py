@@ -633,6 +633,43 @@ class V12HarnessTests(unittest.TestCase):
                     "empty_training",
                 )
 
+    def test_v16_race_window_preserves_post_race_reserve_and_skips_double_parent_blend(self):
+        # Even at remaining=25s on a 48s round, budget respects full 22s post-race reserve (no 5s leak).
+        budget, _, reserve = submission._compute_race_window(48.0, 25.0, is_refresh_round=False)
+        self.assertAlmostEqual(reserve, 22.0)
+        self.assertAlmostEqual(budget, 3.0)
+        budget_tight, _, _ = submission._compute_race_window(48.0, 20.0, is_refresh_round=False)
+        self.assertEqual(budget_tight, 0.0)
+        budget_refresh, _, _ = submission._compute_race_window(120.0, 90.0, is_refresh_round=True)
+        self.assertAlmostEqual(budget_refresh, submission.RACE_BUDGET_REFRESH_CAP)
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            prev = tmp_path / "prev"
+            prev.mkdir()
+            _write_dummy_mlp(prev / BASE_CHECKPOINT_FILENAME, "C")
+            from trainer_harness.executor.hybrid_models import load_bundle, predict_batch
+            from trainer_harness.executor.hybrid_features import extract_dataset
+            from trainer_harness.evaluation.v12_gate import compute_validation_metrics
+
+            parent_b = load_bundle("C", prev)
+            va_rows = _make_dummy_c_rows(64, seed=11, n_regimes=3)
+            x_va, y_va, _, _ = extract_dataset("C", va_rows)
+            p_preds = predict_batch(parent_b, x_va)
+            p_ev = compute_validation_metrics("C", p_preds, y_va)
+            raw_only_anchor = [{
+                "candidate_id": "c_blend_parent_30",
+                "family": "ensemble",
+                "params": {"base": "c_hgb_log1p", "alpha": 0.3, "anchor": "parent"},
+                "val_preds": p_preds,
+                "train_wall_s": 0.001,
+                "model_obj": parent_b,
+            }]
+            ev_list = submission._evaluate_and_refine_candidates(
+                "C", parent_b, p_preds, p_ev, p_ev, raw_only_anchor, x_va, y_va, entity_count=None
+            )
+            self.assertEqual([e["candidate_id"] for e in ev_list], ["c_blend_parent_30"])
+
 
 if __name__ == "__main__":
     unittest.main()

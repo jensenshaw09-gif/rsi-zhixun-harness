@@ -43,6 +43,7 @@ from trainer_harness.executor.hybrid_models import (
     predict_one,
     race_candidates,
     save_bundle,
+    summarize_active_components,
 )
 from trainer_harness.planner.v9_decision import (
     CANDIDATE_SYSTEM,
@@ -66,9 +67,22 @@ MINIMUM_ATTEMPTS = 3
 MAXIMUM_ATTEMPTS = 10
 ITERATION_STATE_FILE = "contest-iterations.json"
 ITERATION_UPLOAD_RESERVE = 10
-RACE_CPU_BUDGET_MIN = 1.5
-RACE_CPU_BUDGET_MAX = 3.5
+POST_RACE_RESERVE_MAX = 22.0
+RACE_BUDGET_NORMAL_CAP = 14.0
+RACE_BUDGET_REFRESH_CAP = 8.0
 BLEND_REFINEMENT_ALPHAS = (0.9, 0.85, 0.8, 0.65, 0.55, 0.35, 0.25, 0.15, 0.08)
+
+
+def _post_race_reserve(wall_limit: float) -> float:
+    return POST_RACE_RESERVE_MAX if wall_limit >= 48.0 else max(12.0, float(wall_limit) * 0.45)
+
+
+def _compute_race_window(wall_limit: float, remaining_now: float, is_refresh_round: bool) -> tuple[float, float, float]:
+    reserved = _post_race_reserve(wall_limit)
+    avail = max(0.0, float(remaining_now) - reserved)
+    cap = RACE_BUDGET_REFRESH_CAP if is_refresh_round else RACE_BUDGET_NORMAL_CAP
+    budget = min(avail, cap)
+    return budget, time.monotonic() + budget, reserved
 
 
 def _encode(value):
@@ -645,7 +659,8 @@ def _evaluate_and_refine_candidates(
 
     improving_raw = [
         c for c in evaluated
-        if c.get("family") != "ensemble" or not str(c["candidate_id"]).endswith(("_70", "_50"))
+        if (c.get("params") or {}).get("anchor") != "parent"
+        and (c.get("family") != "ensemble" or not str(c["candidate_id"]).endswith(("_70", "_50")))
     ]
     improving_raw = [
         c for c in improving_raw
@@ -812,7 +827,8 @@ def train(rnd):
             return _single_skip_round(rnd, progress, "empty_training", "公开训练集为空，保留父检查点。")
         if selection["rows"] < POLICY["minimum_rows"]:
             return _single_skip_round(rnd, progress, "insufficient_validation", "公开验证不足 30 行，保留父检查点。")
-        if _remaining_wall(rnd, timestamp) < 20:
+        wall_limit = float(rnd.wall_seconds if rnd.wall_seconds is not None else 120.0)
+        if _remaining_wall(rnd, timestamp) < _post_race_reserve(wall_limit):
             return _single_skip_round(rnd, progress, "budget_unavailable", "本轮剩余时间不足，保留父检查点。")
 
         baseline_bundle = _resolve_baseline_floor_bundle(rnd, root, parent_bundle, identity, state)
@@ -830,8 +846,6 @@ def train(rnd):
             )
 
         remaining_now = _remaining_wall(rnd, timestamp)
-        race_budget = min(RACE_CPU_BUDGET_MAX, max(RACE_CPU_BUDGET_MIN, remaining_now * 0.15))
-
         drift = feature_drift_summary(x_tr, x_va)
         last_race = state.get("last_race") or {}
         skip_race, new_entities_seen, tail_regressed = _should_skip_race(
@@ -854,8 +868,11 @@ def train(rnd):
             new_entities_seen,
             tail_regressed,
         )
-        effective_race_budget = min(race_budget, 2.5) if is_refresh_round else race_budget
+        effective_race_budget, race_deadline_s, reserved_post_race = _compute_race_window(
+            wall_limit, remaining_now, is_refresh_round
+        )
 
+        race_telemetry: dict[str, Any] = {}
         t_race_start = time.monotonic()
         if skip_race:
             evaluated = []
@@ -871,6 +888,8 @@ def train(rnd):
                 y_va,
                 va_meta,
                 cpu_budget_s=effective_race_budget,
+                deadline_s=race_deadline_s,
+                telemetry=race_telemetry,
                 seed=SEED,
             )
             evaluated = _evaluate_and_refine_candidates(
@@ -886,6 +905,17 @@ def train(rnd):
                 group_keys=va_groups,
             )
         race_wall_s = round(time.monotonic() - t_race_start, 3)
+
+        top_rejections = [
+            {
+                "id": c["candidate_id"],
+                "reason": c["gate"]["primary_reason"],
+                metric: round(float(c["eval"]["metrics"][metric]), 4 if rnd.dataset_key == "A" else 2),
+            }
+            for c in evaluated
+            if c["gate"]["decision"] != "adopt_candidate"
+            and (c.get("params") or {}).get("anchor") != "parent"
+        ][:4]
 
         eligible = [c for c in evaluated if c["gate"]["decision"] == "adopt_candidate"]
         quota_probe = False
@@ -989,6 +1019,11 @@ def train(rnd):
                         "candidates_raced": len(evaluated),
                         "eligible_count": len(eligible),
                         "race_wall_seconds": race_wall_s,
+                        "race_budget_seconds": round(effective_race_budget, 3),
+                        "reserved_post_race_seconds": round(reserved_post_race, 2),
+                        "time_to_first_hybrid_s": race_telemetry.get("time_to_first_hybrid_s"),
+                        "truncated_stages": race_telemetry.get("truncated_stages", []),
+                        "top_rejections": top_rejections,
                         "fallback_used": choice["fallback_used"],
                     }
                 },
@@ -1045,6 +1080,7 @@ def train(rnd):
                 hypothesis=choice["hypothesis"],
             )
 
+        active_components = summarize_active_components(reloaded_bundle)
         mlp_epochs_after = int(reloaded_bundle.base_mlp.meta.get("epochs", 0))
         mlp_steps_after = int(reloaded_bundle.base_mlp.meta.get("steps", 0))
         report_payload = {
@@ -1069,7 +1105,10 @@ def train(rnd):
             "validation_rows": selection["rows"],
             "validation_after": cand_eval["metrics"],
             "post_save_gate": verified_gate,
+            "active_components": active_components,
             "race_wall_seconds": race_wall_s,
+            "time_to_first_hybrid_s": race_telemetry.get("time_to_first_hybrid_s"),
+            "truncated_stages": race_telemetry.get("truncated_stages", []),
         }
         (cand_dir / "training.json").write_text(_encode(report_payload) + "\n", encoding="utf-8")
 
