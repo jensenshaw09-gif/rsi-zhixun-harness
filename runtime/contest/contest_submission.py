@@ -463,13 +463,10 @@ def _evaluate_and_refine_candidates(
             )
             if decision["decision"] != "adopt_candidate":
                 continue
+            cand_entry_preview = {"candidate_id": cid, "eval": ev}
             should_materialize = (
                 best_eligible is None
-                or net_primary_gain(
-                    dataset,
-                    best_eligible["eval"]["metrics"][primary_key],
-                    ev["metrics"][primary_key],
-                )
+                or candidate_rank_key(dataset, cand_entry_preview) < candidate_rank_key(dataset, best_eligible)
             )
             if should_materialize:
                 seen_ids.add(cid)

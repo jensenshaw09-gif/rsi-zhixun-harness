@@ -264,24 +264,30 @@ class HybridModelTests(unittest.TestCase):
 
                 reloaded = load_bundle(ds, dir1)
                 batch_preds = predict_batch(reloaded, x_va)
-                np.testing.assert_allclose(batch_preds, chosen1["val_preds"], atol=1e-10)
+                np.testing.assert_allclose(batch_preds, chosen1["val_preds"], atol=1e-12)
 
-                # Verify 100% per-row stateless predict_one matches batch_preds and SDK shapes.
-                for idx in (0, len(va_rows) // 2, len(va_rows) - 1):
+                # Verify calling predict_one before save_bundle preserves identical deterministic bytes.
+                _ = predict_one(chosen1["model_obj"], va_rows[0]["inputs"])
+                dir3 = tmp_path / f"cand3_{ds}"
+                paths3 = save_bundle(chosen1["model_obj"], dir3)
+                self.assertEqual(bundle_sha256(dir1, paths1), bundle_sha256(dir3, paths3))
+
+                # Verify 100% per-row stateless predict_one matches batch_preds (atol=1e-12) and SDK shapes.
+                for idx in range(len(va_rows)):
                     payload = predict_one(reloaded, va_rows[idx]["inputs"])
                     self.assertEqual(set(payload), {"outputs"})
                     if ds == "A":
                         outputs = payload["outputs"]
                         self.assertEqual(len(outputs), 6)
                         scores = [item["score"] for item in outputs]
-                        self.assertAlmostEqual(sum(scores), 1.0, places=10)
+                        self.assertAlmostEqual(sum(scores), 1.0, places=12)
                         top = max(scores)
                         self.assertEqual(sum(s == top for s in scores), 1)
-                        np.testing.assert_allclose(scores, batch_preds[idx], atol=1e-10)
+                        np.testing.assert_allclose(scores, batch_preds[idx], atol=1e-12)
                     else:
                         val = payload["outputs"]["value"]
                         self.assertTrue(math.isfinite(val) and val >= 0.0)
-                        self.assertAlmostEqual(val, float(batch_preds[idx]), places=8)
+                        np.testing.assert_allclose(val, float(batch_preds[idx]), atol=1e-12)
 
                 # Verify bounded flat component count under repeated blending.
                 b_cur = reloaded

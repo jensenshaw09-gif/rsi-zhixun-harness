@@ -42,7 +42,7 @@ from .hybrid_features import (
     TaskAFeatureTransformer,
     TaskBFeatureTransformer,
     TaskCFeatureTransformer,
-    extract_one,
+    extract_one_list,
 )
 
 HYBRID_BUNDLE_FORMAT = "contest.hybrid-bundle.v1"
@@ -392,19 +392,201 @@ def predict_batch(bundle: HybridBundle, x: np.ndarray) -> np.ndarray:
     return out
 
 
-def predict_one(bundle: HybridBundle, inputs: Any) -> dict[str, Any]:
-    """100% stateless per-row prediction returning exact SDK payload."""
-    x1 = extract_one(bundle.dataset_key, inputs)
-    preds = predict_batch(bundle, x1)
+def _compile_hgb_trees(est: Any) -> tuple[float, tuple[tuple[tuple[bool, int, float, int, int], ...], ...]] | None:
+    """Compile HistGradientBoostingRegressor trees to plain Python tuples for fast single-row eval."""
+    predictors = getattr(est, "_predictors", None)
+    baseline = getattr(est, "_baseline_prediction", None)
+    loss_name = getattr(est, "loss", "squared_error")
+    if (
+        not predictors
+        or baseline is None
+        or loss_name not in ("squared_error", "absolute_error", "quantile")
+    ):
+        return None
+    base = float(np.asarray(baseline).ravel()[0])
+    trees = []
+    for pred_group in predictors:
+        if len(pred_group) != 1:
+            return None
+        nodes = pred_group[0].nodes
+        compiled = []
+        for n in nodes:
+            if n["is_categorical"]:
+                return None
+            if n["is_leaf"]:
+                compiled.append((True, 0, float(n["value"]), 0, 0))
+            else:
+                compiled.append(
+                    (False, int(n["feature_idx"]), float(n["num_threshold"]), int(n["left"]), int(n["right"]))
+                )
+        trees.append(tuple(compiled))
+    return base, tuple(trees)
+
+
+def _predict_hgb_one_compiled(
+    compiled: tuple[float, tuple[tuple[tuple[bool, int, float, int, int], ...], ...]],
+    row: list[float],
+) -> float:
+    total, trees = compiled
+    for nodes in trees:
+        idx = 0
+        while True:
+            is_leaf, fidx, thr, left, right = nodes[idx]
+            if is_leaf:
+                total += thr
+                break
+            idx = left if row[fidx] <= thr else right
+    return total
+
+
+def _predict_base_mlp_one(mlp: Any, row_list: list[float]) -> np.ndarray | float:
+    cache = getattr(mlp, "_fast_mlp_cache", None)
+    if cache is None:
+        mean = mlp.mean
+        scale = mlp.scale
+        w1 = mlp.params["w1"]
+        b1 = mlp.params["b1"]
+        w2 = mlp.params["w2"]
+        b2 = mlp.params["b2"]
+        is_cls = mlp.meta["task"] == "classification"
+        t_mean = float(mlp.meta["target_mean"])
+        t_scale = float(mlp.meta["target_scale"])
+        cache = (mean, scale, w1, b1, w2, b2, is_cls, t_mean, t_scale)
+        mlp._fast_mlp_cache = cache
+    mean, scale, w1, b1, w2, b2, is_cls, t_mean, t_scale = cache
+    x_arr = np.asarray(row_list, dtype=np.float64)
+    x_norm = np.clip((x_arr - mean) / scale, -10.0, 10.0)
+    hidden = np.tanh(x_norm @ w1 + b1)
+    logits = hidden @ w2 + b2
+    if is_cls:
+        logits = logits - np.max(logits)
+        probs = np.exp(logits)
+        return probs / np.sum(probs)
+    val = float(logits[0]) * t_scale + t_mean
+    return val if val > 0.0 else 0.0
+
+
+def _transform_one_list(dataset_key: str, comp: HybridComponent, row: list[float]) -> list[float]:
+    if dataset_key == "A":
+        return comp.transformer.transform_one_list(row)
+    if dataset_key == "B":
+        if comp.transform_mode == "scaled":
+            return comp.transformer.transform_scaled_list(row)
+        return comp.transformer.transform_raw_list(row)
+    if comp.transform_mode == "quad":
+        return comp.transformer.transform_quad_list(row)
+    return comp.transformer.transform_hgb_list(row)
+
+
+def _predict_component_one(bundle: HybridBundle, comp: HybridComponent, row: list[float]) -> Any:
+    if comp.family == "base_mlp":
+        mlp = comp.mlp_override if comp.mlp_override is not None else bundle.base_mlp
+        return _predict_base_mlp_one(mlp, row)
+
+    feats = _transform_one_list(bundle.dataset_key, comp, row)
     if bundle.dataset_key == "A":
-        row = preds[0]
+        cache = getattr(comp, "_fast_lr_cache", None)
+        if cache is None and comp.coef is not None and comp.intercept is not None and comp.classes is not None:
+            cache = ([c.tolist() for c in comp.coef], comp.intercept.tolist(), comp.classes)
+            comp._fast_lr_cache = cache
+        if cache is None:
+            return _predict_logreg_fast(comp, np.asarray([feats], dtype=np.float64))[0]
+        coef_rows, intercepts, classes = cache
+        if len(classes) == 2:
+            crow = coef_rows[0]
+            z = sum(c * v for c, v in zip(crow, feats)) + intercepts[0]
+            z = 500.0 if z > 500.0 else (-500.0 if z < -500.0 else z)
+            p1 = 1.0 / (1.0 + math.exp(-z))
+            probs_partial = [1.0 - p1, p1]
+        else:
+            logits = [sum(c * v for c, v in zip(crow, feats)) + b for crow, b in zip(coef_rows, intercepts)]
+            m_log = max(logits)
+            exps = [math.exp(v - m_log) for v in logits]
+            s_exp = sum(exps)
+            probs_partial = [e / s_exp for e in exps]
+        if len(classes) == 6 and classes == (0, 1, 2, 3, 4, 5):
+            return probs_partial
+        full = [0.0] * 6
+        for cls_idx, prob in zip(classes, probs_partial):
+            full[cls_idx] = prob
+        return full
+
+    if comp.coef is not None and comp.intercept is not None:
+        cache = getattr(comp, "_fast_ridge_cache", None)
+        if cache is None:
+            cache = (comp.coef.tolist(), float(comp.intercept))
+            comp._fast_ridge_cache = cache
+        coef_list, intercept_f = cache
+        raw = sum(c * v for c, v in zip(coef_list, feats)) + intercept_f
+    else:
+        compiled = getattr(comp, "_compiled_hgb", _UNSET)
+        if compiled is _UNSET:
+            compiled = _compile_hgb_trees(comp.estimator)
+            comp._compiled_hgb = compiled
+        if compiled is not None:
+            raw = _predict_hgb_one_compiled(compiled, feats)
+        else:
+            raw = float(comp.estimator.predict(np.asarray([feats], dtype=np.float64))[0])
+
+    if comp.target_transform == "log1p":
+        clamped = 0.0 if raw < 0.0 else (12.0 if raw > 12.0 else raw)
+        pred = math.expm1(clamped)
+    else:
+        pred = raw
+    return pred if pred > 0.0 else 0.0
+
+
+_UNSET = object()
+
+
+def _break_ties_one_list(probs: list[float]) -> list[float]:
+    clean = [p if (math.isfinite(p) and p >= 0.0) else 0.0 for p in probs]
+    total = sum(clean)
+    if total <= 0.0:
+        clean = [1.0 / 6.0] * 6
+    else:
+        clean = [p / total for p in clean]
+    winner = max(range(6), key=clean.__getitem__)
+    top = clean[winner]
+    if sum(1 for p in clean if p == top) > 1:
+        for j in range(6):
+            if j != winner and clean[j] == top:
+                clean[j] = math.nextafter(top, 0.0)
+        s = sum(clean)
+        clean = [p / s for p in clean]
+    return clean
+
+
+def predict_one(bundle: HybridBundle, inputs: Any) -> dict[str, Any]:
+    """100% stateless per-row prediction returning exact SDK payload (pure-Python fast path)."""
+    row_list = extract_one_list(bundle.dataset_key, inputs)
+    if bundle.dataset_key == "A":
+        if not bundle.components:
+            acc = list(_predict_base_mlp_one(bundle.base_mlp, row_list))
+        else:
+            acc = [0.0] * 6
+            for comp in bundle.components:
+                w = comp.weight
+                part = _predict_component_one(bundle, comp, row_list)
+                for j in range(6):
+                    acc[j] += w * float(part[j])
+        probs = _break_ties_one_list(acc)
         return {
             "outputs": [
-                {"label": label, "score": float(score)}
-                for label, score in zip(CLASSES, row)
+                {"label": label, "score": score}
+                for label, score in zip(CLASSES, probs)
             ]
         }
-    return {"outputs": {"value": float(preds[0])}}
+
+    if not bundle.components:
+        val = float(_predict_base_mlp_one(bundle.base_mlp, row_list))
+    else:
+        val = 0.0
+        for comp in bundle.components:
+            val += comp.weight * float(_predict_component_one(bundle, comp, row_list))
+    if not math.isfinite(val) or val < 0.0:
+        val = 0.0
+    return {"outputs": {"value": val}}
 
 
 def load_bundle(
@@ -1176,7 +1358,7 @@ def _race_task_c(
             metadata={"max_iter": n_iter, "log1p": use_log, "low_weighted": False},
         )
         raw_pred = hgb.predict(x_va_hgb)
-        preds = np.maximum(0.0, np.expm1(np.clip(raw_pred, 0.0, 10.0)) if use_log else raw_pred)
+        preds = np.maximum(0.0, np.expm1(np.clip(raw_pred, 0.0, 12.0)) if use_log else raw_pred)
         rec = _make_record(
             cid,
             comp.family,
