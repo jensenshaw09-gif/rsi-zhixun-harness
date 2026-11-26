@@ -132,6 +132,22 @@ def _entity_stats(meta_list, dataset):
     return entity_count, len(entities), missing, signatures
 
 
+def _extract_group_keys(meta_list, dataset):
+    """Extract deterministic entity keys for local host/validation evaluation only."""
+    fields = ENTITY_FIELDS.get(dataset)
+    if fields is None or not meta_list:
+        return None
+    keys = []
+    for meta in meta_list:
+        if not isinstance(meta, dict):
+            return None
+        vals = [meta.get(f) for f in fields]
+        if any(type(v) not in (str, int) or not str(v).strip() for v in vals):
+            return None
+        keys.append("/".join(str(v).strip() for v in vals))
+    return keys if len(set(keys)) >= 2 else None
+
+
 def _split_sha256(path_hint, ids, y):
     if isinstance(path_hint, (str, Path)):
         p = Path(path_hint)
@@ -177,6 +193,7 @@ def _load_splits(rnd):
         va_support = {"rows": len(va_ids)}
 
     va_entity_count, va_known_entities, va_missing, _ = _entity_stats(va_meta, dataset)
+    va_group_keys = _extract_group_keys(va_meta, dataset)
     _, _, _, tr_signatures = _entity_stats(tr_meta, dataset)
 
     training_info = {
@@ -192,6 +209,7 @@ def _load_splits(rnd):
         "entity_count": va_entity_count,
         "known_entities": va_known_entities,
         "missing_entity_rows": va_missing,
+        "group_keys": va_group_keys,
     }
     return x_tr, y_tr, tr_meta, training_info, x_va, y_va, va_meta, selection_info
 
@@ -416,8 +434,10 @@ def _evaluate_and_refine_candidates(
     parent_eval,
     baseline_eval,
     raw_candidates,
+    x_va,
     y_val,
     entity_count,
+    group_keys=None,
 ):
     evaluated = []
     seen_ids = set()
@@ -426,14 +446,12 @@ def _evaluate_and_refine_candidates(
         if cid in seen_ids:
             continue
         seen_ids.add(cid)
-        ev = compute_validation_metrics(dataset, cand["val_preds"], y_val)
+        ev = compute_validation_metrics(dataset, cand["val_preds"], y_val, group_keys=group_keys)
         decision = v12_gate(
             dataset, parent_eval, ev, entity_count=entity_count, baseline_eval=baseline_eval
         )
         evaluated.append({**cand, "eval": ev, "gate": decision})
 
-    # Fast in-memory convex-blend refinement on the top raw candidates if needed
-    # (rescues candidates that gained primary metric but narrowly missed a protection guard).
     primary_key = "macro_f1" if dataset == "A" else "rmse"
     parent_primary = parent_eval["metrics"][primary_key]
     eligible = [c for c in evaluated if c["gate"]["decision"] == "adopt_candidate"]
@@ -456,8 +474,24 @@ def _evaluate_and_refine_candidates(
             cid = f"{base_cand['candidate_id']}_p{int(round(alpha * 100))}"
             if cid in seen_ids:
                 continue
-            blend_preds = _clip_or_tiebreak_blend(dataset, alpha, base_cand["val_preds"], parent_preds)
-            ev = compute_validation_metrics(dataset, blend_preds, y_val)
+            fast_preds = _clip_or_tiebreak_blend(dataset, alpha, base_cand["val_preds"], parent_preds)
+            fast_ev = compute_validation_metrics(dataset, fast_preds, y_val, group_keys=group_keys)
+            fast_decision = v12_gate(
+                dataset, parent_eval, fast_ev, entity_count=entity_count, baseline_eval=baseline_eval
+            )
+            if fast_decision["decision"] != "adopt_candidate":
+                continue
+            if best_eligible is not None and (
+                candidate_rank_key(dataset, {"candidate_id": cid, "eval": fast_ev})
+                >= candidate_rank_key(dataset, best_eligible)
+            ):
+                continue
+            blended_bundle = blend_bundles(
+                base_cand["model_obj"], parent_bundle, alpha, candidate_id=cid
+            )
+            # Re-verify actual post-normalization bundle predictions so component pruning cannot evade the gate.
+            blend_preds = predict_batch(blended_bundle, x_va)
+            ev = compute_validation_metrics(dataset, blend_preds, y_val, group_keys=group_keys)
             decision = v12_gate(
                 dataset, parent_eval, ev, entity_count=entity_count, baseline_eval=baseline_eval
             )
@@ -470,9 +504,6 @@ def _evaluate_and_refine_candidates(
             )
             if should_materialize:
                 seen_ids.add(cid)
-                blended_bundle = blend_bundles(
-                    base_cand["model_obj"], parent_bundle, alpha, candidate_id=cid
-                )
                 entry = {
                     "candidate_id": cid,
                     "family": "ensemble",
@@ -506,29 +537,27 @@ def _parent_drift_vs_train(parent_bundle, x_val):
 def _compact_metrics_for_prompt(dataset, ev):
     m = ev["metrics"]
     if dataset == "A":
-        return {
-            "macro_f1": round(float(m["macro_f1"]), 5),
-            "accuracy": round(float(m["accuracy"]), 5),
-            "class_f1": {k: round(float(v), 4) for k, v in m["class_f1"].items()},
-            "diagnostics": ev.get("diagnostics"),
+        out = {
+            "f1": round(float(m["macro_f1"]), 4),
+            "acc": round(float(m["accuracy"]), 4),
+            "min_cf1": round(float(min(m["class_f1"].values())), 4),
         }
+        top_conf = (ev.get("diagnostics") or {}).get("top_confusions")
+        if top_conf:
+            out["top_conf"] = f"{top_conf[0]['actual']}->{top_conf[0]['predicted']}:{top_conf[0]['count']}"
+        return out
     out = {
-        "rmse": round(float(m["rmse"]), 3),
-        "mae": round(float(m["mae"]), 3),
+        "rmse": round(float(m["rmse"]), 2),
+        "mae": round(float(m["mae"]), 2),
     }
+    if m.get("group_rmse_mean") is not None:
+        out["g_mean"] = round(float(m["group_rmse_mean"]), 2)
+    if m.get("group_rmse_max") is not None:
+        out["g_max"] = round(float(m["group_rmse_max"]), 2)
     if dataset == "C":
-        out.update(
-            positive_error_p95=round(float(m["positive_error_p95"]), 2),
-            overestimate_rate=round(float(m["overestimate_rate"]), 4),
-            nasa_mean=round(float(m["nasa_mean"]), 1),
-            low_rul_rows=m.get("low_rul_rows"),
-            low_rul_positive_error_p95=(
-                round(float(m["low_rul_positive_error_p95"]), 2)
-                if m.get("low_rul_positive_error_p95") is not None else None
-            ),
-        )
-    if ev.get("diagnostics"):
-        out["diagnostics"] = ev["diagnostics"]
+        out["nasa"] = round(float(m["nasa_mean"]), 0)
+        if m.get("low_rul_positive_error_p95") is not None:
+            out["low_p95"] = round(float(m["low_rul_positive_error_p95"]), 1)
     return out
 
 
@@ -603,15 +632,18 @@ def train(rnd):
             return _single_skip_round(rnd, progress, "budget_unavailable", "本轮剩余时间不足，保留父检查点。")
 
         baseline_bundle = _resolve_baseline_floor_bundle(rnd, root, parent_bundle, identity, state)
+        va_groups = selection.get("group_keys")
         parent_preds = predict_batch(parent_bundle, x_va)
         parent_eval = compute_validation_metrics(
-            rnd.dataset_key, parent_preds, y_va, x_val=x_va, include_diagnostics=True
+            rnd.dataset_key, parent_preds, y_va, x_val=x_va, group_keys=va_groups, include_diagnostics=True
         )
         if baseline_bundle is parent_bundle:
             baseline_eval = parent_eval
         else:
             baseline_preds = predict_batch(baseline_bundle, x_va)
-            baseline_eval = compute_validation_metrics(rnd.dataset_key, baseline_preds, y_va)
+            baseline_eval = compute_validation_metrics(
+                rnd.dataset_key, baseline_preds, y_va, group_keys=va_groups
+            )
 
         remaining_now = _remaining_wall(rnd, timestamp)
         race_budget = min(RACE_CPU_BUDGET_MAX, max(RACE_CPU_BUDGET_MIN, remaining_now * 0.15))
@@ -659,8 +691,10 @@ def train(rnd):
                 parent_eval,
                 baseline_eval,
                 raw_candidates,
+                x_va,
                 y_va,
                 selection["entity_count"],
+                group_keys=va_groups,
             )
         race_wall_s = round(time.monotonic() - t_race_start, 3)
 
@@ -706,37 +740,37 @@ def train(rnd):
         if base_drift is not None:
             drift.update(base_drift)
 
-        prompt_context = {
-            "task_id": rnd.dataset_key,
-            "task": task,
-            "primary_metric": metric,
-            "round": rnd.round_index,
-            "parent_family": parent_bundle.family,
-            "released_train_rows": training["rows"],
-            "public_validation_rows": selection["rows"],
-            "protection_coverage_available": coverage,
-            "candidates_retrained_on_current_release": True,
-            "measurement_quota": {
-                "measured_attempts": len(attempts),
-                "minimum_required": MINIMUM_ATTEMPTS,
-                "quota_probe_required": quota_probe,
-            },
-            "feature_drift": drift,
-            "parent_diagnostics": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
-            "baseline_floor": {
-                metric: round(float(baseline_eval["metrics"][metric]), 5 if rnd.dataset_key == "A" else 3)
-            },
-            "previous_experiment": previous,
-            "candidate_table": compact_candidate_table(rnd.dataset_key, parent_eval, evaluated, max_rows=8),
-            "allowed_candidate_ids": allowed_ids,
-            "preferred_candidate_id": fallback_id,
-            "evidence_refs": evidence_refs,
-            "race_wall_seconds": race_wall_s,
-            "remaining_wall_seconds": round(_remaining_wall(rnd, timestamp), 2),
-        }
-        if rnd.dataset_key == "A":
-            prompt_context["training_class_support"] = training["support"]
-            prompt_context["validation_class_support"] = selection["support"]
+        if best_eligible is None:
+            prompt_context = {
+                "task_id": rnd.dataset_key,
+                "round": rnd.round_index,
+                "status": "skipped_race" if skip_race else "no_eligible_candidate",
+                "parent": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
+                "drift_z": round(float(drift.get("mean_abs_z_vs_base_scaler", drift.get("mean_abs_z", 0.0))), 3),
+                "allowed_candidate_ids": [],
+                "preferred_candidate_id": "keep",
+                "evidence_refs": [],
+            }
+        else:
+            prompt_context = {
+                "task_id": rnd.dataset_key,
+                "round": rnd.round_index,
+                "parent_family": parent_bundle.family,
+                "rows": [training["rows"], selection["rows"]],
+                "candidates_retrained_on_current_release": True,
+                "measurement_quota": {
+                    "measured_attempts": len(attempts),
+                    "minimum_required": MINIMUM_ATTEMPTS,
+                    "quota_probe_required": quota_probe,
+                },
+                "drift_z": round(float(drift.get("mean_abs_z_vs_base_scaler", drift.get("mean_abs_z", 0.0))), 3),
+                "parent": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
+                "floor": round(float(baseline_eval["metrics"][metric]), 4 if rnd.dataset_key == "A" else 2),
+                "candidate_table": compact_candidate_table(rnd.dataset_key, parent_eval, evaluated, max_rows=4),
+                "allowed_candidate_ids": allowed_ids,
+                "preferred_candidate_id": fallback_id,
+                "evidence_refs": evidence_refs,
+            }
 
         reply = _model(rnd, CANDIDATE_SYSTEM, prompt_context)
         choice = parse_candidate_choice_with_fallback(
@@ -771,6 +805,7 @@ def train(rnd):
         cand_dir = root / "candidate"
         checkpoint_paths = save_bundle(chosen_cand["model_obj"], cand_dir)
         cand_bundle_sha = bundle_sha256(cand_dir, checkpoint_paths)
+        cand_ckpt_sha = sha256(cand_dir / BASE_CHECKPOINT_FILENAME)
 
         if cand_bundle_sha == identity["bundle_sha256"]:
             return _finish_iteration(
@@ -779,6 +814,31 @@ def train(rnd):
                 "no_improving_candidate",
                 "候选产物与当前父检查点字节一致，跳过重复上传。",
                 hypothesis=choice["hypothesis"],
+            )
+
+        # Reload serialized artifact from disk and re-run full prediction + protection gate
+        # before upload so pruning, renormalization, or pickle roundtrip cannot drift past gates.
+        reloaded_bundle = load_bundle(rnd.dataset_key, cand_dir, baseline_dir=BASELINE_ROOT)
+        reloaded_preds = predict_batch(reloaded_bundle, x_va)
+        cand_eval = compute_validation_metrics(
+            rnd.dataset_key, reloaded_preds, y_va, x_val=x_va, group_keys=va_groups
+        )
+        verified_gate = v12_gate(
+            rnd.dataset_key,
+            parent_eval,
+            cand_eval,
+            entity_count=selection["entity_count"],
+            baseline_eval=baseline_eval,
+        )
+        if not quota_probe and verified_gate["decision"] != "adopt_candidate":
+            return _finish_iteration(
+                rnd,
+                progress,
+                "post_save_gate_rejected",
+                f"落盘回读复核未通过保护门 ({verified_gate['primary_reason']})，保留父检查点。",
+                hypothesis=choice["hypothesis"],
+                force_save_state=not skip_race,
+                extra_config={"post_save_gate": verified_gate},
             )
 
         remaining = _remaining_wall(rnd, timestamp)
@@ -792,15 +852,22 @@ def train(rnd):
                 hypothesis=choice["hypothesis"],
             )
 
-        cand_eval = chosen_cand["eval"]
+        mlp_epochs_after = int(reloaded_bundle.base_mlp.meta.get("epochs", 0))
+        mlp_steps_after = int(reloaded_bundle.base_mlp.meta.get("steps", 0))
         report_payload = {
-            "schema_version": 2,
+            "schema_version": 3,
             "task_id": rnd.dataset_key,
             "round": rnd.round_index,
             "candidate_id": chosen_cand["candidate_id"],
             "family": chosen_cand["family"],
             "params": chosen_cand.get("params", {}),
             "checkpoint_paths": checkpoint_paths,
+            "parent_checkpoint_sha256": identity["sha256"],
+            "candidate_checkpoint_sha256": cand_ckpt_sha,
+            "base_mlp_epochs_before": identity["epochs"],
+            "base_mlp_epochs_after": mlp_epochs_after,
+            "base_mlp_steps_before": identity["steps"],
+            "base_mlp_steps_after": mlp_steps_after,
             "parent_bundle_sha256": identity["bundle_sha256"],
             "candidate_bundle_sha256": cand_bundle_sha,
             "train_sha256": training["sha256"],
@@ -808,13 +875,14 @@ def train(rnd):
             "train_rows": training["rows"],
             "validation_rows": selection["rows"],
             "validation_after": cand_eval["metrics"],
+            "post_save_gate": verified_gate,
             "race_wall_seconds": race_wall_s,
         }
         (cand_dir / "training.json").write_text(_encode(report_payload) + "\n", encoding="utf-8")
 
         change_summary = (
-            f"V12本地赛马选出 {chosen_cand['candidate_id']} ({chosen_cand['family']})，"
-            f"通过非劣保护门并相对父模型取得净增益。"
+            f"V13本地赛马选出 {chosen_cand['candidate_id']} ({chosen_cand['family']})，"
+            f"BaseMLP 步数 {identity['steps']}->{mlp_steps_after}，落盘回读通过完整保护门。"
         )
         record = {
             "round": rnd.round_index,
@@ -823,6 +891,10 @@ def train(rnd):
             "recipe_id": chosen_cand["candidate_id"],
             "parent_sha256": identity["bundle_sha256"],
             "candidate_sha256": cand_bundle_sha,
+            "parent_checkpoint_sha256": identity["sha256"],
+            "candidate_checkpoint_sha256": cand_ckpt_sha,
+            "base_mlp_steps_before": identity["steps"],
+            "base_mlp_steps_after": mlp_steps_after,
             "checkpoint_paths": checkpoint_paths,
             "train_sha256": training["sha256"],
             "training_rows": training["rows"],
@@ -832,7 +904,7 @@ def train(rnd):
             "evidence_refs": choice["evidence_refs"],
             "parent_metrics": parent_eval["metrics"],
             "candidate_metrics": cand_eval["metrics"],
-            "gate_reason": chosen_cand["gate"]["primary_reason"],
+            "gate_reason": verified_gate["primary_reason"],
             "cost": {"wall_seconds": round(time.monotonic() - timestamp, 3), "race_wall_seconds": race_wall_s},
             "fallback_used": choice["fallback_used"],
         }

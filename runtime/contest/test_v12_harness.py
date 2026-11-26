@@ -360,6 +360,44 @@ class V12HarnessTests(unittest.TestCase):
                 self.assertEqual(quota["minimum_required"], submission.MINIMUM_ATTEMPTS)
                 self.assertIsInstance(quota["quota_probe_required"], bool)
 
+    def test_v13_continuation_lineage_and_residual_roundtrip(self):
+        from trainer_harness.executor.hybrid_features import extract_dataset
+        from trainer_harness.executor.hybrid_models import load_bundle, predict_batch, predict_one, race_candidates, save_bundle
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            for ds, rows_fn in (("B", _make_dummy_b_rows), ("C", _make_dummy_c_rows)):
+                prev = tmp_path / f"prev_{ds}"
+                prev.mkdir()
+                _write_dummy_mlp(prev / BASE_CHECKPOINT_FILENAME, ds)
+                parent_sha = sha256(prev / BASE_CHECKPOINT_FILENAME)
+                parent_bundle = load_bundle(ds, prev)
+                parent_steps = int(parent_bundle.base_mlp.meta["steps"])
+
+                tr_rows = rows_fn(120, seed=10 + (1 if ds == "C" else 0))
+                va_rows = rows_fn(70, seed=20 + (1 if ds == "C" else 0))
+                x_tr, y_tr, _, m_tr = extract_dataset(ds, tr_rows)
+                x_va, y_va, _, m_va = extract_dataset(ds, va_rows)
+                cands = race_candidates(ds, 1, parent_bundle, x_tr, y_tr, m_tr, x_va, y_va, m_va, seed=42)
+                self.assertTrue(any(c["family"].startswith("residual") for c in cands))
+                for cand in cands:
+                    b = cand["model_obj"]
+                    self.assertGreater(int(b.base_mlp.meta["steps"]), parent_steps)
+                    self.assertTrue(any(comp.family == "base_mlp" and comp.weight > 0 for comp in b.components))
+                    d = tmp_path / f"out_{ds}_{cand['candidate_id']}"
+                    save_bundle(b, d)
+                    self.assertNotEqual(sha256(d / BASE_CHECKPOINT_FILENAME), parent_sha)
+
+                res_cand = next(c for c in cands if c["family"] == "residual_hgb")
+                res_dir = tmp_path / f"res_{ds}"
+                save_bundle(res_cand["model_obj"], res_dir)
+                reloaded = load_bundle(ds, res_dir)
+                batch_preds = predict_batch(reloaded, x_va)
+                np.testing.assert_allclose(batch_preds, res_cand["val_preds"], atol=1e-12)
+                for idx in range(min(10, len(va_rows))):
+                    one = predict_one(reloaded, va_rows[idx]["inputs"])["outputs"]["value"]
+                    np.testing.assert_allclose(one, float(batch_preds[idx]), atol=1e-12)
+
 
 if __name__ == "__main__":
     unittest.main()

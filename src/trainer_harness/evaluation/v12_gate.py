@@ -14,14 +14,17 @@ from .c_tail import LOW_RUL_LIMIT, MINIMUM_LOW_RUL_ROWS, tail_metrics
 from .public_regression import PUBLIC_REGRESSION_MIN_ROWS
 
 V12_GATE_POLICY = {
-    "schema_version": 2,
-    "mode": "v12_non_inferior_net_gain",
+    "schema_version": 3,
+    "mode": "v13_non_inferior_net_gain_entity_guarded",
     "a_class_drop_max": POLICY["a_class_drop_max"],
     "b_relative_mae_rise_max": POLICY["b_relative_mae_rise_max"],
     "c_positive_error_p95_absolute_rise_max": POLICY["c_positive_error_p95_absolute_rise_max"],
     "c_positive_error_p95_relative_rise_max": POLICY["c_positive_error_p95_relative_rise_max"],
     "c_nasa_non_worsening": True,
     "c_low_rul_p95_non_worsening": True,
+    "entity_group_mean_non_worsening": True,
+    "entity_rmse_relative_rise_max": 0.12,
+    "entity_rmse_absolute_rise_max": 8.0,
     "minimum_rows": POLICY["minimum_rows"],
     "minimum_ungrouped_regression_rows": PUBLIC_REGRESSION_MIN_ROWS,
     "minimum_class_support": POLICY["minimum_class_support"],
@@ -71,6 +74,7 @@ def compute_validation_metrics(
     y_val: np.ndarray,
     *,
     x_val: np.ndarray | None = None,
+    group_keys: list[str] | None = None,
     include_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """Compute vectorized public validation metrics, panels, and optional diagnostics."""
@@ -128,12 +132,30 @@ def compute_validation_metrics(
             {"rows": len(y_1d[offset::2]), "metrics": regression_metrics(task_id, preds_1d[offset::2], y_1d[offset::2])}
             for offset in (0, 1)
         ]
+    entity_groups = None
+    if group_keys is not None and len(group_keys) == n and all(isinstance(g, str) and g for g in group_keys):
+        grouped_idx: dict[str, list[int]] = {}
+        for idx, gname in enumerate(group_keys):
+            grouped_idx.setdefault(gname, []).append(idx)
+        if len(grouped_idx) >= POLICY["minimum_devices"]:
+            per_group = {
+                gname: {
+                    "rows": len(idxs),
+                    **regression_metrics(task_id, preds_1d[idxs], y_1d[idxs]),
+                }
+                for gname, idxs in grouped_idx.items()
+            }
+            group_rmses = [item["rmse"] for item in per_group.values()]
+            metrics["group_rmse_mean"] = float(sum(group_rmses) / len(group_rmses))
+            metrics["group_rmse_max"] = float(max(group_rmses))
+            entity_groups = per_group
     result = {
         "task_id": task_id,
         "rows": n,
         "support": {"rows": n},
         "metrics": metrics,
         "panels": panels,
+        "groups": entity_groups,
     }
     if include_diagnostics:
         err = preds_1d - y_1d
@@ -241,6 +263,26 @@ def v12_gate(
         if type(entity_count) is not int or entity_count < POLICY["minimum_devices"]:
             result["primary_reason"] = "insufficient_entities"
             return result
+        p_groups = parent_eval.get("groups")
+        c_groups = candidate_eval.get("groups")
+        if isinstance(p_groups, dict) and isinstance(c_groups, dict):
+            p_gmean = pm.get("group_rmse_mean")
+            c_gmean = cm.get("group_rmse_mean")
+            if _finite_nonneg(p_gmean) and _finite_nonneg(c_gmean):
+                if float(c_gmean) > float(p_gmean) + 1e-6:
+                    result["primary_reason"] = "entity_group_mean_regressed"
+                    return result
+            rel_max = float(V12_GATE_POLICY["entity_rmse_relative_rise_max"])
+            abs_max = float(V12_GATE_POLICY["entity_rmse_absolute_rise_max"])
+            for gname, p_item in p_groups.items():
+                c_item = c_groups.get(gname)
+                if not isinstance(c_item, dict):
+                    continue
+                pr = float(p_item["rmse"])
+                cr = float(c_item["rmse"])
+                if cr > pr + max(abs_max, rel_max * pr) + 1e-9:
+                    result["primary_reason"] = f"entity_regressed:{gname}"
+                    return result
     else:
         if rows < PUBLIC_REGRESSION_MIN_ROWS:
             result["primary_reason"] = "insufficient_public_rows"
@@ -318,7 +360,7 @@ def candidate_rank_key(task_id: str, candidate_entry: dict[str, Any]) -> tuple[A
     if task_id == "B":
         return (round(float(metrics["rmse"]), 10), round(float(metrics["mae"]), 10), candidate_entry["candidate_id"])
     nasa = max(0.0, float(metrics.get("nasa_mean", 0.0)))
-    c_score = float(metrics["rmse"]) + 1.0 * math.log1p(nasa)
+    c_score = float(metrics["rmse"]) + 2.5 * math.log1p(nasa)
     return (
         round(c_score, 6),
         round(float(metrics["rmse"]), 10),
@@ -332,7 +374,7 @@ def compact_candidate_table(
     parent_eval: dict[str, Any],
     evaluated_candidates: list[dict[str, Any]],
     *,
-    max_rows: int = 8,
+    max_rows: int = 4,
 ) -> list[dict[str, Any]]:
     """Build a compact comparison table of local race candidates for the 27B prompt."""
     pm = parent_eval["metrics"]
@@ -340,50 +382,42 @@ def compact_candidate_table(
                       key=lambda c: candidate_rank_key(task_id, c))
     rejected = sorted([c for c in evaluated_candidates if c["gate"]["decision"] != "adopt_candidate"],
                       key=lambda c: candidate_rank_key(task_id, c))
-    ordered = eligible[: max(1, max_rows - 2)] + rejected[:2]
-    if len(ordered) < max_rows:
-        seen = {c["candidate_id"] for c in ordered}
-        for c in eligible + rejected:
-            if c["candidate_id"] not in seen:
-                ordered.append(c)
-                seen.add(c["candidate_id"])
-            if len(ordered) >= max_rows:
-                break
+    ordered = eligible[:max_rows] if eligible else rejected[: min(2, max_rows)]
 
     rows = []
     for c in ordered[:max_rows]:
         cm = c["eval"]["metrics"]
         entry: dict[str, Any] = {
-            "candidate_id": c["candidate_id"],
-            "family": c["family"],
-            "eligible": c["gate"]["decision"] == "adopt_candidate",
-            "gate_reason": c["gate"]["primary_reason"],
-            "train_wall_s": c.get("train_wall_s"),
+            "id": c["candidate_id"],
+            "ok": c["gate"]["decision"] == "adopt_candidate",
+            "why": c["gate"]["primary_reason"],
         }
         if task_id == "A":
             min_cls_delta = min(cm["class_f1"][k] - pm["class_f1"][k] for k in CLASSES)
             entry.update(
-                macro_f1=round(float(cm["macro_f1"]), 5),
-                delta_macro_f1=round(float(cm["macro_f1"] - pm["macro_f1"]), 5),
-                min_class_f1_delta=round(float(min_cls_delta), 5),
+                f1=round(float(cm["macro_f1"]), 4),
+                df1=round(float(cm["macro_f1"] - pm["macro_f1"]), 4),
+                min_cd=round(float(min_cls_delta), 4),
             )
         elif task_id == "B":
             entry.update(
-                rmse=round(float(cm["rmse"]), 3),
-                delta_rmse=round(float(cm["rmse"] - pm["rmse"]), 3),
-                mae=round(float(cm["mae"]), 3),
-                delta_mae=round(float(cm["mae"] - pm["mae"]), 3),
+                rmse=round(float(cm["rmse"]), 2),
+                d_rmse=round(float(cm["rmse"] - pm["rmse"]), 2),
+                mae=round(float(cm["mae"]), 2),
             )
+            if cm.get("group_rmse_mean") is not None:
+                entry["g_mean"] = round(float(cm["group_rmse_mean"]), 2)
         else:
             entry.update(
-                rmse=round(float(cm["rmse"]), 3),
-                delta_rmse=round(float(cm["rmse"] - pm["rmse"]), 3),
-                nasa_mean=round(float(cm["nasa_mean"]), 1),
-                low_rul_p95=(
-                    round(float(cm["low_rul_positive_error_p95"]), 2)
+                rmse=round(float(cm["rmse"]), 2),
+                d_rmse=round(float(cm["rmse"] - pm["rmse"]), 2),
+                nasa=round(float(cm["nasa_mean"]), 0),
+                low_p95=(
+                    round(float(cm["low_rul_positive_error_p95"]), 1)
                     if cm.get("low_rul_positive_error_p95") is not None else None
                 ),
-                p95=round(float(cm["positive_error_p95"]), 2),
             )
+            if cm.get("group_rmse_mean") is not None:
+                entry["g_mean"] = round(float(cm["group_rmse_mean"]), 2)
         rows.append(entry)
     return rows
