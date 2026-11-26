@@ -12,6 +12,14 @@ SYSTEM = (
     'Keep hypothesis and expected_evidence to one short sentence each. '
     'For keep, explain the reason in hypothesis. Do not invent parameters or evidence.'
 )
+CANDIDATE_SYSTEM = (
+    'You are the V12 training strategy selector. Review the drift diagnostics, error hotspots, '
+    'and locally raced candidate_table (each with eligible true/false and gate_reason). '
+    'Choose one eligible candidate_id from allowed_candidate_ids, or "keep" if none is eligible '
+    'or a concrete unresolved risk exists. Return ONLY one JSON object with keys: '
+    'candidate_id, evidence_refs (subset of supplied evidence_refs), hypothesis (1 short sentence), '
+    'expected_evidence (1 short sentence). Do not invent candidate IDs or metrics.'
+)
 
 
 def _unique_pairs(pairs):
@@ -87,7 +95,86 @@ def compact_experiment(previous):
     return {"candidate_id": previous["candidate_id"], "round": previous["round"],
             "selected": previous.get("selected_artifact_id") == previous["candidate_id"],
             "metric_changes": changes, "gate_reason": previous.get("gate_reason"),
-            "recipe_id": previous.get("recipe_id"), "cost": previous.get("cost")}
+            "recipe_id": previous.get("recipe_id"), "family": previous.get("family"),
+            "cost": previous.get("cost")}
+
+
+def _extract_json_object(text):
+    """Parse bare/fenced JSON or extract the first JSON object as a resilient helper."""
+    try:
+        return parse_model_json(text)
+    except ValueError:
+        if not isinstance(text, str):
+            raise
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end <= start:
+            raise ValueError("no JSON object found in model reply")
+        return json.loads(text[start : end + 1], object_pairs_hook=_unique_pairs)
+
+
+def parse_candidate_choice_with_fallback(text, allowed_ids, evidence_refs, *, fallback_id="keep"):
+    """Parse 27B single-RPC candidate selection JSON with deterministic fallback."""
+    allowed_set = set(allowed_ids)
+    refs_list = list(evidence_refs)
+    default_hypothesis = (
+        f"Deterministic fallback to best locally gated candidate {fallback_id}."
+        if fallback_id != "keep"
+        else "No locally raced candidate improved over parent with protections; keep parent."
+    )
+    default_expected = "Host evaluation confirms net primary gain while preserving protections."
+
+    try:
+        reply = _extract_json_object(text)
+        if not isinstance(reply, dict):
+            raise ValueError("reply must be a JSON object")
+        cid = reply.get("candidate_id")
+        if not isinstance(cid, str) or (cid != "keep" and cid not in allowed_set):
+            raise ValueError("invalid candidate_id")
+        raw_refs = reply.get("evidence_refs", [])
+        if not isinstance(raw_refs, list) or any(not isinstance(r, str) for r in raw_refs):
+            refs = refs_list
+        else:
+            refs = [r for r in dict.fromkeys(raw_refs) if r in refs_list] or refs_list
+        hypothesis = reply.get("hypothesis")
+        expected = reply.get("expected_evidence")
+        hyp_text = hypothesis.strip()[:400] if isinstance(hypothesis, str) and hypothesis.strip() else default_hypothesis
+        exp_text = expected.strip()[:400] if isinstance(expected, str) and expected.strip() else default_expected
+        if cid == "keep":
+            return {
+                "kind": "keep",
+                "candidate_id": "keep",
+                "evidence_refs": refs if reply.get("evidence_refs") else [],
+                "hypothesis": hyp_text,
+                "expected_evidence": exp_text,
+                "fallback_used": False,
+            }
+        return {
+            "kind": "select",
+            "candidate_id": cid,
+            "evidence_refs": refs,
+            "hypothesis": hyp_text,
+            "expected_evidence": exp_text,
+            "fallback_used": False,
+        }
+    except (ValueError, TypeError):
+        if fallback_id == "keep" or fallback_id not in allowed_set:
+            return {
+                "kind": "keep",
+                "candidate_id": "keep",
+                "evidence_refs": [],
+                "hypothesis": default_hypothesis,
+                "expected_evidence": default_expected,
+                "fallback_used": True,
+            }
+        return {
+            "kind": "select",
+            "candidate_id": fallback_id,
+            "evidence_refs": refs_list,
+            "hypothesis": default_hypothesis,
+            "expected_evidence": default_expected,
+            "fallback_used": True,
+        }
 
 
 def should_pause(attempts, parent_sha, training):

@@ -16,7 +16,7 @@ COPY --from=official_baselines /cpu-a-guide-20261110-v1/baselines /opt/official-
 COPY --from=official_baselines /cpu-b-rul-20261110-v1/baselines /opt/official-baselines/cpu-b-rul-20261110-v1/baselines
 COPY --from=official_baselines /cpu-c-guide-20261110-v1/baselines /opt/official-baselines/cpu-c-guide-20261110-v1/baselines
 ENV PYTHONPATH=/app/src:/opt/harness-deps PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
-    OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BASELINE_CPU_THREADS=1 HOME=/tmp
+    OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BASELINE_CPU_THREADS=1 LOKY_MAX_CPU_COUNT=1 HOME=/tmp
 WORKDIR /app
 USER 65532:65532
 CMD ["python3", "/app/harness.py", "describe"]

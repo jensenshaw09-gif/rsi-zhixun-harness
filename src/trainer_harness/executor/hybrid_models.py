@@ -1,0 +1,1266 @@
+"""Fast, deterministic hybrid model engine for Tasks A, B, and C.
+
+Preserves official BaseMLP compatibility for Round-1 initialization,
+safety-floor ensembling, and deterministic serialization alongside sklearn
+models within strict single-thread CPU and wall-time budgets.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+import hashlib
+import importlib.util
+import io
+import json
+import math
+import os
+from pathlib import Path
+import pickle
+import sys
+import time
+from typing import Any
+import zipfile
+
+for _env_key in (
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "LOKY_MAX_CPU_COUNT",
+):
+    os.environ.setdefault(_env_key, "1")
+
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import LogisticRegression, Ridge
+
+from .hybrid_features import (
+    CLASSES,
+    FEATURE_DIMS,
+    TASKS,
+    TaskAFeatureTransformer,
+    TaskBFeatureTransformer,
+    TaskCFeatureTransformer,
+    extract_one,
+)
+
+HYBRID_BUNDLE_FORMAT = "contest.hybrid-bundle.v1"
+HYBRID_MODEL_FILENAME = "hybrid_model.pkl"
+BASE_CHECKPOINT_FILENAME = "checkpoint.npz"
+MAX_COMPONENTS = 6
+MIN_COMPONENT_WEIGHT = 0.02
+
+_PACK_BY_DATASET = {
+    "A": "cpu-a-guide-20261110-v1",
+    "B": "cpu-b-rul-20261110-v1",
+    "C": "cpu-c-guide-20261110-v1",
+}
+_DEFAULT_BASELINE_ROOTS = (
+    Path("/opt/official-baselines"),
+    Path(r"D:\比赛资料\训练包及baseline"),
+)
+
+
+class _FallbackBaseMLP:
+    """Minimal compatible BaseMLP reader/predictor when baselines package is absent."""
+
+    PARAMETERS = ("w1", "b1", "w2", "b2")
+    FORMAT = "contest.cpu-mlp.v1"
+    MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self.params: dict[str, np.ndarray] = {}
+        self.first: dict[str, np.ndarray] = {}
+        self.second: dict[str, np.ndarray] = {}
+        self.mean: np.ndarray = np.empty(0)
+        self.scale: np.ndarray = np.empty(0)
+        self.meta: dict[str, Any] = {}
+
+    @classmethod
+    def load(cls, path: str | Path) -> "_FallbackBaseMLP":
+        path = Path(path)
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > cls.MAX_CHECKPOINT_BYTES:
+            raise ValueError("checkpoint must be a regular file no larger than 16 MiB")
+        with np.load(path, allow_pickle=False) as arrays:
+            obj = cls()
+            obj.meta = json.loads(str(arrays["metadata"]))
+            obj.params = {k: arrays[k].copy() for k in cls.PARAMETERS}
+            obj.first = {k: arrays["adam_first_" + k].copy() for k in cls.PARAMETERS}
+            obj.second = {k: arrays["adam_second_" + k].copy() for k in cls.PARAMETERS}
+            obj.mean = arrays["mean"].copy()
+            obj.scale = arrays["scale"].copy()
+        obj.validate()
+        return obj
+
+    def validate(self) -> None:
+        if self.meta.get("format") != self.FORMAT:
+            raise ValueError("unsupported checkpoint format")
+
+    def normalized(self, x: np.ndarray) -> np.ndarray:
+        if x.ndim != 2 or x.shape[1] != len(self.meta["paths"]) or not np.isfinite(x).all():
+            raise ValueError("invalid feature matrix")
+        return np.clip((x - self.mean) / self.scale, -10.0, 10.0)
+
+    def forward(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        hidden = np.tanh(x @ self.params["w1"] + self.params["b1"])
+        return hidden, hidden @ self.params["w2"] + self.params["b2"]
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        _, logits = self.forward(self.normalized(x))
+        if self.meta["task"] == "classification":
+            logits = logits - logits.max(axis=1, keepdims=True)
+            result = np.exp(logits)
+            return result / result.sum(axis=1, keepdims=True)
+        return np.maximum(0.0, logits[:, 0] * self.meta["target_scale"] + self.meta["target_mean"])
+
+    def fit(self, x: np.ndarray, y: np.ndarray, epochs: int) -> list[float]:
+        if type(epochs) is not int or not 1 <= epochs <= 10000:
+            raise ValueError("epochs must be between 1 and 10000")
+        x_norm = self.normalized(x)
+        target = (
+            (y - self.meta["target_mean"]) / self.meta["target_scale"]
+            if self.meta["task"] == "regression"
+            else y
+        )
+        losses = []
+        for _ in range(epochs):
+            rng = np.random.default_rng(np.random.SeedSequence([self.meta["seed"], self.meta["epochs"]]))
+            order = rng.permutation(len(x_norm))
+            loss_sum = 0.0
+            for start in range(0, len(order), self.meta["batch_size"]):
+                idx = order[start : start + self.meta["batch_size"]]
+                batch, expected = x_norm[idx], target[idx]
+                hidden, logits = self.forward(batch)
+                if self.meta["task"] == "classification":
+                    logits = logits - logits.max(axis=1, keepdims=True)
+                    probs = np.exp(logits)
+                    probs /= probs.sum(axis=1, keepdims=True)
+                    loss_sum -= float(np.log(np.maximum(probs[np.arange(len(idx)), expected], 1e-300)).sum())
+                    delta = probs
+                    delta[np.arange(len(idx)), expected] -= 1.0
+                    delta /= len(idx)
+                else:
+                    error = logits[:, 0] - expected
+                    loss_sum += float(np.sum(error ** 2))
+                    delta = (2.0 * error / len(idx))[:, None]
+                grads = {"w2": hidden.T @ delta, "b2": delta.sum(axis=0)}
+                h_delta = (delta @ self.params["w2"].T) * (1.0 - hidden ** 2)
+                grads["w1"] = batch.T @ h_delta
+                grads["b1"] = h_delta.sum(axis=0)
+                norm = math.sqrt(sum(float(np.sum(g * g)) for g in grads.values()))
+                self.meta["steps"] += 1
+                clip = min(1.0, 5.0 / max(norm, 1e-12))
+                for name, grad in grads.items():
+                    grad = grad * clip
+                    self.first[name] = 0.9 * self.first[name] + 0.1 * grad
+                    self.second[name] = 0.999 * self.second[name] + 0.001 * (grad ** 2)
+                    first = self.first[name] / (1.0 - 0.9 ** self.meta["steps"])
+                    second = self.second[name] / (1.0 - 0.999 ** self.meta["steps"])
+                    self.params[name] -= self.meta["learning_rate"] * first / (np.sqrt(second) + 1e-8)
+            self.meta["epochs"] += 1
+            losses.append(loss_sum / len(x_norm))
+        return losses
+
+    def save(self, path: str | Path) -> None:
+        arrays = {
+            **self.params,
+            **{"adam_first_" + k: v for k, v in self.first.items()},
+            **{"adam_second_" + k: v for k, v in self.second.items()},
+            "mean": self.mean,
+            "scale": self.scale,
+            "metadata": np.array(json.dumps(self.meta, sort_keys=True, separators=(",", ":"), allow_nan=False)),
+        }
+        with Path(path).open("xb") as stream, zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
+            for name in sorted(arrays):
+                buffer = io.BytesIO()
+                np.lib.format.write_array(buffer, arrays[name], allow_pickle=False)
+                info = zipfile.ZipInfo(name + ".npy", date_time=(1980, 1, 1, 0, 0, 0))
+                info.external_attr = 0o600 << 16
+                archive.writestr(info, buffer.getvalue())
+
+
+def _resolve_baseline_model_class(dataset_key: str, baseline_dir: str | Path | None = None):
+    candidates: list[Path] = []
+    if baseline_dir is not None:
+        base = Path(baseline_dir)
+        candidates.extend([base / "baselines", base / _PACK_BY_DATASET[dataset_key] / "baselines", base])
+    for root in _DEFAULT_BASELINE_ROOTS:
+        candidates.append(root / _PACK_BY_DATASET[dataset_key] / "baselines")
+
+    for directory in candidates:
+        model_file = directory / "model.py"
+        if model_file.is_file():
+            namespace = f"_hybrid_official_baseline_{dataset_key}"
+            if namespace in sys.modules:
+                return importlib.import_module(f"{namespace}.model").Model
+            init_file = directory / "__init__.py"
+            if init_file.is_file():
+                spec = importlib.util.spec_from_file_location(
+                    namespace, init_file, submodule_search_locations=[str(directory)]
+                )
+                package = importlib.util.module_from_spec(spec)
+                sys.modules[namespace] = package
+                spec.loader.exec_module(package)
+                return importlib.import_module(f"{namespace}.model").Model
+    return _FallbackBaseMLP
+
+
+def load_base_mlp(dataset_key: str, checkpoint_path: str | Path, baseline_dir: str | Path | None = None):
+    model_cls = _resolve_baseline_model_class(dataset_key, baseline_dir)
+    return model_cls.load(checkpoint_path)
+
+
+def _clone_base_mlp(mlp: Any) -> Any:
+    return copy.deepcopy(mlp)
+
+
+@dataclass
+class HybridComponent:
+    name: str
+    family: str
+    weight: float
+    estimator: Any = None
+    transformer: Any = None
+    target_transform: str = "identity"
+    transform_mode: str = "default"
+    coef: np.ndarray | None = None
+    intercept: np.ndarray | float | None = None
+    classes: tuple[int, ...] | None = None
+    mlp_override: Any = None
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "family": self.family,
+            "weight": float(self.weight),
+            "estimator": self.estimator,
+            "transformer": self.transformer,
+            "target_transform": self.target_transform,
+            "transform_mode": self.transform_mode,
+            "coef": self.coef,
+            "intercept": self.intercept,
+            "classes": self.classes,
+            "mlp_override": self.mlp_override,
+        }
+
+    @classmethod
+    def from_payload(cls, data: dict[str, Any]) -> "HybridComponent":
+        return cls(**data)
+
+
+@dataclass
+class HybridBundle:
+    dataset_key: str
+    task: str
+    family: str
+    round_index: int
+    base_mlp: Any
+    components: list[HybridComponent] = field(default_factory=list)
+    base_mlp_bytes: bytes | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_plain_base_mlp(self) -> bool:
+        return (
+            len(self.components) == 1
+            and self.components[0].family == "base_mlp"
+            and self.components[0].mlp_override is None
+        )
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "format": HYBRID_BUNDLE_FORMAT,
+            "dataset_key": self.dataset_key,
+            "task": self.task,
+            "family": self.family,
+            "round_index": self.round_index,
+            "components": [
+                {"name": c.name, "family": c.family, "weight": round(float(c.weight), 6)}
+                for c in self.components
+            ],
+            "base_mlp_epochs": int(self.base_mlp.meta.get("epochs", 0)),
+            "base_mlp_steps": int(self.base_mlp.meta.get("steps", 0)),
+        }
+
+
+def _break_classification_ties(probs: np.ndarray) -> np.ndarray:
+    """Ensure finite probabilities summing to 1 with a strictly unique row argmax."""
+    probs = np.asarray(probs, dtype=np.float64)
+    probs = np.where(np.isfinite(probs) & (probs >= 0.0), probs, 0.0)
+    row_sums = probs.sum(axis=1, keepdims=True)
+    bad = row_sums[:, 0] <= 0.0
+    if np.any(bad):
+        probs[bad] = 1.0 / probs.shape[1]
+        row_sums = probs.sum(axis=1, keepdims=True)
+    probs = probs / row_sums
+    for i in range(len(probs)):
+        row = probs[i]
+        winner = int(np.argmax(row))
+        top = float(row[winner])
+        tie_mask = row == top
+        if np.sum(tie_mask) > 1:
+            for j in range(len(row)):
+                if j != winner and row[j] == top:
+                    row[j] = math.nextafter(top, 0.0)
+            row /= row.sum()
+    return probs
+
+
+def _predict_logreg_fast(comp: HybridComponent, x_trans: np.ndarray) -> np.ndarray:
+    classes = comp.classes
+    coef = comp.coef
+    intercept = comp.intercept
+    n = len(x_trans)
+    if coef is None or intercept is None or classes is None:
+        probs_partial = comp.estimator.predict_proba(x_trans)
+        classes = tuple(int(c) for c in comp.estimator.classes_)
+    else:
+        if len(classes) == 2:
+            logits = np.clip(x_trans @ coef[0] + intercept[0], -500.0, 500.0)
+            p1 = 1.0 / (1.0 + np.exp(-logits))
+            probs_partial = np.column_stack((1.0 - p1, p1))
+        else:
+            logits = x_trans @ coef.T + intercept
+            logits = logits - logits.max(axis=1, keepdims=True)
+            exp_logits = np.exp(logits)
+            probs_partial = exp_logits / exp_logits.sum(axis=1, keepdims=True)
+    if len(classes) == 6 and classes == (0, 1, 2, 3, 4, 5):
+        return probs_partial
+    full = np.zeros((n, 6), dtype=np.float64)
+    for col_idx, cls_idx in enumerate(classes):
+        full[:, cls_idx] = probs_partial[:, col_idx]
+    return full
+
+
+def _transform_for_component(dataset_key: str, comp: HybridComponent, x: np.ndarray) -> np.ndarray:
+    if dataset_key == "A":
+        return comp.transformer.transform(x)
+    if dataset_key == "B":
+        if comp.transform_mode == "scaled":
+            return comp.transformer.transform_scaled(x)
+        return comp.transformer.transform_raw(x)
+    if comp.transform_mode == "quad":
+        return comp.transformer.transform_quad(x)
+    return comp.transformer.transform_hgb(x)
+
+
+def _predict_component(bundle: HybridBundle, comp: HybridComponent, x: np.ndarray) -> np.ndarray:
+    if comp.family == "base_mlp":
+        mlp = comp.mlp_override if comp.mlp_override is not None else bundle.base_mlp
+        return mlp.predict(x)
+
+    x_trans = _transform_for_component(bundle.dataset_key, comp, x)
+    if bundle.dataset_key == "A":
+        return _predict_logreg_fast(comp, x_trans)
+
+    if comp.coef is not None and comp.intercept is not None:
+        raw = x_trans @ comp.coef + float(comp.intercept)
+    else:
+        raw = comp.estimator.predict(x_trans)
+
+    if comp.target_transform == "log1p":
+        pred = np.expm1(np.clip(raw, 0.0, 12.0))
+    else:
+        pred = raw
+    return np.maximum(0.0, np.asarray(pred, dtype=np.float64))
+
+
+def predict_batch(bundle: HybridBundle, x: np.ndarray) -> np.ndarray:
+    """Fast vectorized batch prediction returning (N, 6) for A or (N,) for B/C."""
+    expected_dim = FEATURE_DIMS[bundle.dataset_key]
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != expected_dim or not len(arr):
+        raise ValueError(f"expected non-empty (N, {expected_dim}) matrix")
+    if not np.isfinite(arr).all():
+        raise ValueError("input matrix contains non-finite values")
+
+    if not bundle.components:
+        out = bundle.base_mlp.predict(arr)
+    elif bundle.dataset_key == "A":
+        out = np.zeros((len(arr), 6), dtype=np.float64)
+        for comp in bundle.components:
+            out += comp.weight * _predict_component(bundle, comp, arr)
+    else:
+        out = np.zeros(len(arr), dtype=np.float64)
+        for comp in bundle.components:
+            out += comp.weight * _predict_component(bundle, comp, arr)
+
+    if bundle.dataset_key == "A":
+        return _break_classification_ties(out)
+    out = np.where(np.isfinite(out), np.maximum(0.0, out), 0.0)
+    return out
+
+
+def predict_one(bundle: HybridBundle, inputs: Any) -> dict[str, Any]:
+    """100% stateless per-row prediction returning exact SDK payload."""
+    x1 = extract_one(bundle.dataset_key, inputs)
+    preds = predict_batch(bundle, x1)
+    if bundle.dataset_key == "A":
+        row = preds[0]
+        return {
+            "outputs": [
+                {"label": label, "score": float(score)}
+                for label, score in zip(CLASSES, row)
+            ]
+        }
+    return {"outputs": {"value": float(preds[0])}}
+
+
+def load_bundle(
+    dataset_key: str | None,
+    model_dir: str | Path,
+    baseline_dir: str | Path | None = None,
+) -> HybridBundle:
+    """Load a HybridBundle from a model directory (or fallback checkpoint.npz)."""
+    target = Path(model_dir).resolve(strict=True)
+    if target.is_file():
+        checkpoint_path = target
+        hybrid_path = target.parent / HYBRID_MODEL_FILENAME
+    else:
+        checkpoint_path = target / BASE_CHECKPOINT_FILENAME
+        hybrid_path = target / HYBRID_MODEL_FILENAME
+
+    if not checkpoint_path.is_file():
+        raise ValueError(f"missing {BASE_CHECKPOINT_FILENAME} in {target}")
+    raw_bytes = checkpoint_path.read_bytes()
+
+    if dataset_key is None:
+        with np.load(checkpoint_path, allow_pickle=False) as arrays:
+            meta = json.loads(str(arrays["metadata"]))
+            dataset_key = meta.get("profile")
+    if dataset_key not in TASKS:
+        raise ValueError(f"unsupported dataset_key: {dataset_key!r}")
+
+    base_mlp = load_base_mlp(dataset_key, checkpoint_path, baseline_dir=baseline_dir)
+
+    if target.is_dir() and hybrid_path.is_file():
+        with hybrid_path.open("rb") as stream:
+            payload = pickle.load(stream)
+        if not isinstance(payload, dict) or payload.get("format") != HYBRID_BUNDLE_FORMAT:
+            raise ValueError("invalid hybrid_model.pkl format")
+        if payload.get("dataset_key") != dataset_key:
+            raise ValueError("hybrid_model.pkl dataset_key mismatch")
+        components = [HybridComponent.from_payload(item) for item in payload["components"]]
+        return HybridBundle(
+            dataset_key=dataset_key,
+            task=TASKS[dataset_key],
+            family=str(payload.get("family", "hybrid")),
+            round_index=int(payload.get("round_index", 1)),
+            base_mlp=base_mlp,
+            components=components,
+            base_mlp_bytes=raw_bytes,
+            metadata=dict(payload.get("metadata", {})),
+        )
+
+    return HybridBundle(
+        dataset_key=dataset_key,
+        task=TASKS[dataset_key],
+        family="base_mlp",
+        round_index=0,
+        base_mlp=base_mlp,
+        components=[HybridComponent(name="base_mlp", family="base_mlp", weight=1.0)],
+        base_mlp_bytes=raw_bytes,
+        metadata={"format": "contest.cpu-mlp.v1"},
+    )
+
+
+def save_bundle(bundle: HybridBundle, candidate_dir: str | Path) -> list[str]:
+    """Deterministically serialize bundle into candidate_dir; return relative checkpoint_paths."""
+    out_dir = Path(candidate_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = out_dir / BASE_CHECKPOINT_FILENAME
+    if ckpt_path.exists():
+        ckpt_path.unlink()
+    if bundle.base_mlp_bytes is not None:
+        ckpt_path.write_bytes(bundle.base_mlp_bytes)
+    else:
+        bundle.base_mlp.save(ckpt_path)
+
+    paths = [BASE_CHECKPOINT_FILENAME]
+    if not bundle.is_plain_base_mlp:
+        hybrid_path = out_dir / HYBRID_MODEL_FILENAME
+        payload = {
+            "format": HYBRID_BUNDLE_FORMAT,
+            "dataset_key": bundle.dataset_key,
+            "task": bundle.task,
+            "family": bundle.family,
+            "round_index": bundle.round_index,
+            "components": [comp.to_payload() for comp in bundle.components],
+            "metadata": dict(sorted(bundle.metadata.items())),
+        }
+        hybrid_path.write_bytes(pickle.dumps(payload, protocol=4))
+        paths.append(HYBRID_MODEL_FILENAME)
+    return paths
+
+
+def _normalize_components(components: list[HybridComponent]) -> list[HybridComponent]:
+    """Merge compatible BaseMLP entries, prune negligible weights, and cap component count."""
+    merged: list[HybridComponent] = []
+    base_weight = 0.0
+    for comp in components:
+        if comp.weight <= 0.0:
+            continue
+        if comp.family == "base_mlp" and comp.mlp_override is None:
+            base_weight += comp.weight
+        else:
+            merged.append(copy.copy(comp))
+    if base_weight > 0.0:
+        merged.append(HybridComponent(name="base_mlp", family="base_mlp", weight=base_weight))
+
+    merged = [c for c in merged if c.weight >= MIN_COMPONENT_WEIGHT]
+    if not merged:
+        return [HybridComponent(name="base_mlp", family="base_mlp", weight=1.0)]
+    merged.sort(key=lambda c: (-c.weight, c.name))
+    merged = merged[:MAX_COMPONENTS]
+    total = sum(c.weight for c in merged)
+    for comp in merged:
+        comp.weight = float(comp.weight / total)
+    return merged
+
+
+def blend_bundles(
+    new_bundle: HybridBundle,
+    parent_bundle: HybridBundle,
+    alpha: float,
+    *,
+    candidate_id: str | None = None,
+) -> HybridBundle:
+    """Create a bounded flat convex blend: alpha * new_bundle + (1 - alpha) * parent_bundle."""
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError("alpha must be in [0, 1]")
+    if new_bundle.dataset_key != parent_bundle.dataset_key:
+        raise ValueError("cannot blend bundles from different datasets")
+    if alpha == 1.0:
+        return new_bundle
+    if alpha == 0.0:
+        return parent_bundle
+
+    scaled: list[HybridComponent] = []
+    for comp in new_bundle.components:
+        c = copy.copy(comp)
+        c.weight = comp.weight * alpha
+        scaled.append(c)
+
+    parent_differs = new_bundle.base_mlp_bytes != parent_bundle.base_mlp_bytes
+    for comp in parent_bundle.components:
+        c = copy.copy(comp)
+        c.weight = comp.weight * (1.0 - alpha)
+        if c.family == "base_mlp" and c.mlp_override is None and parent_differs:
+            c.mlp_override = _clone_base_mlp(parent_bundle.base_mlp)
+        scaled.append(c)
+
+    components = _normalize_components(scaled)
+    return HybridBundle(
+        dataset_key=new_bundle.dataset_key,
+        task=new_bundle.task,
+        family="ensemble",
+        round_index=new_bundle.round_index,
+        base_mlp=new_bundle.base_mlp,
+        base_mlp_bytes=new_bundle.base_mlp_bytes,
+        components=components,
+        metadata={"blend_alpha": round(float(alpha), 4), "candidate_id": candidate_id or "blend"},
+    )
+
+
+def _macro_f1(probs: np.ndarray, y: np.ndarray) -> float:
+    pred = probs.argmax(axis=1)
+    scores = []
+    for cls in range(6):
+        tp = int(np.sum((pred == cls) & (y == cls)))
+        denom = int(np.sum(pred == cls) + np.sum(y == cls))
+        scores.append(2.0 * tp / denom if denom else 0.0)
+    return float(np.mean(scores))
+
+
+def _rmse(preds: np.ndarray, y: np.ndarray) -> float:
+    err = preds - y
+    return float(np.sqrt(np.mean(err * err)))
+
+
+def _make_record(
+    candidate_id: str,
+    family: str,
+    params: dict[str, Any],
+    bundle: HybridBundle,
+    val_preds: np.ndarray,
+    train_wall_s: float,
+) -> dict[str, Any]:
+    return {
+        "candidate_id": candidate_id,
+        "family": family,
+        "params": params,
+        "val_preds": val_preds,
+        "train_wall_s": round(float(train_wall_s), 4),
+        "model_obj": bundle,
+    }
+
+
+def _fit_continued_mlp(
+    parent_bundle: HybridBundle,
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    epochs: int,
+    lr_mult: float,
+    batch_size: int | None = None,
+) -> tuple[Any, bytes]:
+    mlp = _clone_base_mlp(parent_bundle.base_mlp)
+    mlp.meta["learning_rate"] = float(mlp.meta["learning_rate"] * lr_mult)
+    if batch_size is not None:
+        mlp.meta["batch_size"] = int(batch_size)
+    mlp.fit(x_train, y_train, epochs)
+    buf = io.BytesIO()
+    arrays = {
+        **mlp.params,
+        **{"adam_first_" + k: v for k, v in mlp.first.items()},
+        **{"adam_second_" + k: v for k, v in mlp.second.items()},
+        "mean": mlp.mean,
+        "scale": mlp.scale,
+        "metadata": np.array(json.dumps(mlp.meta, sort_keys=True, separators=(",", ":"), allow_nan=False)),
+    }
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name in sorted(arrays):
+            arr_buf = io.BytesIO()
+            np.lib.format.write_array(arr_buf, arrays[name], allow_pickle=False)
+            info = zipfile.ZipInfo(name + ".npy", date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o600 << 16
+            archive.writestr(info, arr_buf.getvalue())
+    return mlp, buf.getvalue()
+
+
+def _race_task_a(
+    round_index: int,
+    parent_bundle: HybridBundle,
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_val: np.ndarray,
+    y_val: np.ndarray,
+    cpu_budget_s: float,
+    seed: int,
+) -> list[dict[str, Any]]:
+    t_start = time.perf_counter()
+    records: list[dict[str, Any]] = []
+
+    t0 = time.perf_counter()
+    transformer = TaskAFeatureTransformer().fit(x_train)
+    x_tr_s = transformer.transform(x_train)
+    x_va_s = transformer.transform(x_val)
+    feat_time = time.perf_counter() - t0
+
+    unique_cls, cls_counts = np.unique(y_train, return_counts=True)
+    lr_records: list[dict[str, Any]] = []
+
+    if len(unique_cls) >= 2:
+        for c_val in (0.1, 0.3, 1.0, 3.0):
+            if time.perf_counter() - t_start > cpu_budget_s:
+                break
+            t1 = time.perf_counter()
+            lr = LogisticRegression(
+                C=c_val, class_weight="balanced", max_iter=500, solver="lbfgs", random_state=seed
+            )
+            lr.fit(x_tr_s, y_train)
+            comp = HybridComponent(
+                name=f"a_lr_bal_c{c_val}",
+                family="logreg",
+                weight=1.0,
+                estimator=lr,
+                transformer=transformer,
+                coef=lr.coef_.copy(),
+                intercept=lr.intercept_.copy(),
+                classes=tuple(int(c) for c in lr.classes_),
+            )
+            bundle = HybridBundle(
+                dataset_key="A",
+                task="classification",
+                family="logreg",
+                round_index=round_index,
+                base_mlp=parent_bundle.base_mlp,
+                base_mlp_bytes=parent_bundle.base_mlp_bytes,
+                components=[comp],
+                metadata={"C": c_val, "weighting": "balanced"},
+            )
+            preds = _break_classification_ties(_predict_logreg_fast(comp, x_va_s))
+            rec = _make_record(
+                f"a_lr_bal_c{c_val}",
+                "logreg",
+                {"C": c_val, "class_weight": "balanced"},
+                bundle,
+                preds,
+                feat_time + (time.perf_counter() - t1),
+            )
+            records.append(rec)
+            lr_records.append(rec)
+
+        if len(x_train) >= 50 and (time.perf_counter() - t_start) < cpu_budget_s:
+            recency = np.linspace(0.5, 1.5, len(x_train), dtype=np.float64)
+            inv_freq = np.zeros(6, dtype=np.float64)
+            for cls_id, cnt in zip(unique_cls, cls_counts):
+                inv_freq[int(cls_id)] = len(x_train) / (len(unique_cls) * float(cnt))
+            w_rec = recency * inv_freq[y_train]
+            w_rec /= w_rec.mean()
+            for c_val in (0.3, 1.0):
+                if time.perf_counter() - t_start > cpu_budget_s:
+                    break
+                t1 = time.perf_counter()
+                lr = LogisticRegression(C=c_val, max_iter=500, solver="lbfgs", random_state=seed)
+                lr.fit(x_tr_s, y_train, sample_weight=w_rec)
+                comp = HybridComponent(
+                    name=f"a_lr_recency_c{c_val}",
+                    family="logreg",
+                    weight=1.0,
+                    estimator=lr,
+                    transformer=transformer,
+                    coef=lr.coef_.copy(),
+                    intercept=lr.intercept_.copy(),
+                    classes=tuple(int(c) for c in lr.classes_),
+                )
+                bundle = HybridBundle(
+                    dataset_key="A",
+                    task="classification",
+                    family="logreg",
+                    round_index=round_index,
+                    base_mlp=parent_bundle.base_mlp,
+                    base_mlp_bytes=parent_bundle.base_mlp_bytes,
+                    components=[comp],
+                    metadata={"C": c_val, "weighting": "recency_balanced"},
+                )
+                preds = _break_classification_ties(_predict_logreg_fast(comp, x_va_s))
+                rec = _make_record(
+                    f"a_lr_recency_c{c_val}",
+                    "logreg",
+                    {"C": c_val, "weighting": "recency_balanced"},
+                    bundle,
+                    preds,
+                    feat_time + (time.perf_counter() - t1),
+                )
+                records.append(rec)
+                lr_records.append(rec)
+
+    mlp_bundle: HybridBundle | None = None
+    mlp_preds: np.ndarray | None = None
+    if (time.perf_counter() - t_start) < cpu_budget_s:
+        for epochs, lr_mult in ((1, 0.3), (3, 0.3)):
+            if time.perf_counter() - t_start > cpu_budget_s:
+                break
+            t1 = time.perf_counter()
+            mlp, mlp_bytes = _fit_continued_mlp(parent_bundle, x_train, y_train, epochs, lr_mult)
+            cand_bundle = HybridBundle(
+                dataset_key="A",
+                task="classification",
+                family="base_mlp",
+                round_index=round_index,
+                base_mlp=mlp,
+                base_mlp_bytes=mlp_bytes,
+                components=[HybridComponent(name="base_mlp", family="base_mlp", weight=1.0)],
+                metadata={"epochs": epochs, "lr_mult": lr_mult},
+            )
+            preds = predict_batch(cand_bundle, x_val)
+            rec = _make_record(
+                f"a_mlp_e{epochs}",
+                "base_mlp",
+                {"epochs": epochs, "lr_mult": lr_mult},
+                cand_bundle,
+                preds,
+                time.perf_counter() - t1,
+            )
+            records.append(rec)
+            if mlp_bundle is None or _macro_f1(preds, y_val) >= _macro_f1(mlp_preds, y_val):
+                mlp_bundle = cand_bundle
+                mlp_preds = preds
+
+    if lr_records:
+        lr_records.sort(key=lambda r: _macro_f1(r["val_preds"], y_val), reverse=True)
+        best_lr = lr_records[0]
+        parent_preds = predict_batch(parent_bundle, x_val)
+        for alpha in (0.7, 0.5):
+            cid = f"a_blend_parent_{int(alpha * 100)}"
+            blended = blend_bundles(best_lr["model_obj"], parent_bundle, alpha, candidate_id=cid)
+            preds = _break_classification_ties(alpha * best_lr["val_preds"] + (1.0 - alpha) * parent_preds)
+            records.append(
+                _make_record(
+                    cid,
+                    "ensemble",
+                    {"base": best_lr["candidate_id"], "alpha": alpha, "anchor": "parent"},
+                    blended,
+                    preds,
+                    0.001,
+                )
+            )
+        if mlp_bundle is not None and mlp_preds is not None:
+            cid = "a_blend_lr_mlp_70"
+            blended_mlp = blend_bundles(best_lr["model_obj"], mlp_bundle, 0.7, candidate_id=cid)
+            preds = _break_classification_ties(0.7 * best_lr["val_preds"] + 0.3 * mlp_preds)
+            records.append(
+                _make_record(
+                    cid,
+                    "ensemble",
+                    {"base": best_lr["candidate_id"], "alpha": 0.7, "anchor": "continued_mlp"},
+                    blended_mlp,
+                    preds,
+                    0.001,
+                )
+            )
+    return records
+
+
+def _race_task_b(
+    round_index: int,
+    parent_bundle: HybridBundle,
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_val: np.ndarray,
+    y_val: np.ndarray,
+    cpu_budget_s: float,
+    seed: int,
+) -> list[dict[str, Any]]:
+    t_start = time.perf_counter()
+    records: list[dict[str, Any]] = []
+
+    t0 = time.perf_counter()
+    transformer = TaskBFeatureTransformer().fit(x_train)
+    x_tr_raw = transformer.transform_raw(x_train)
+    x_va_raw = transformer.transform_raw(x_val)
+    x_tr_s = transformer.transform_scaled(x_train)
+    x_va_s = transformer.transform_scaled(x_val)
+    feat_time = time.perf_counter() - t0
+
+    # Target-only sample balancing weights (zero meta/id leakage)
+    bins = np.clip(np.floor(y_train / 50.0).astype(np.int64), 0, 1000)
+    bin_counts = np.bincount(bins)
+    w_bin_sqrt = 1.0 / np.sqrt(bin_counts[bins] + 10.0)
+    w_bin_sqrt /= w_bin_sqrt.mean()
+
+    ridge_records: dict[str, dict[str, Any]] = {}
+    for cid, alpha, weights in (
+        ("b_ridge_unw_a100", 100.0, None),
+        ("b_ridge_unw_a500", 500.0, None),
+        ("b_ridge_binsqrt_a100", 100.0, w_bin_sqrt),
+    ):
+        if time.perf_counter() - t_start > cpu_budget_s:
+            break
+        t1 = time.perf_counter()
+        ridge = Ridge(alpha=alpha, random_state=seed)
+        ridge.fit(x_tr_s, y_train, sample_weight=weights)
+        comp = HybridComponent(
+            name=cid,
+            family="ridge",
+            weight=1.0,
+            estimator=ridge,
+            transformer=transformer,
+            transform_mode="scaled",
+            coef=ridge.coef_.copy(),
+            intercept=float(ridge.intercept_),
+        )
+        bundle = HybridBundle(
+            dataset_key="B",
+            task="regression",
+            family="ridge",
+            round_index=round_index,
+            base_mlp=parent_bundle.base_mlp,
+            base_mlp_bytes=parent_bundle.base_mlp_bytes,
+            components=[comp],
+            metadata={"alpha": alpha, "weighting": "bin_sqrt" if weights is not None else "unweighted"},
+        )
+        preds = np.maximum(0.0, x_va_s @ comp.coef + float(comp.intercept))
+        rec = _make_record(
+            cid, "ridge", {"alpha": alpha}, bundle, preds, feat_time + (time.perf_counter() - t1)
+        )
+        records.append(rec)
+        ridge_records[cid] = rec
+
+    hgb_records: dict[str, dict[str, Any]] = {}
+    for cid, max_iter, max_depth, lr, l2, use_log in (
+        ("b_hgb_log1p_d4", 120, 4, 0.06, 5.0, True),
+        ("b_hgb_mse_d4", 120, 4, 0.06, 5.0, False),
+        ("b_hgb_log1p_d5", 120, 5, 0.05, 2.0, True),
+    ):
+        if time.perf_counter() - t_start > cpu_budget_s:
+            break
+        t1 = time.perf_counter()
+        hgb = HistGradientBoostingRegressor(
+            max_iter=max_iter,
+            max_depth=max_depth,
+            learning_rate=lr,
+            min_samples_leaf=min(25, max(2, len(x_train) // 5)),
+            l2_regularization=l2,
+            random_state=seed,
+        )
+        y_fit = np.log1p(y_train) if use_log else y_train
+        hgb.fit(x_tr_raw, y_fit)
+        comp = HybridComponent(
+            name=cid,
+            family="hgb_log1p" if use_log else "hgb",
+            weight=1.0,
+            estimator=hgb,
+            transformer=transformer,
+            target_transform="log1p" if use_log else "identity",
+            transform_mode="raw",
+        )
+        bundle = HybridBundle(
+            dataset_key="B",
+            task="regression",
+            family=comp.family,
+            round_index=round_index,
+            base_mlp=parent_bundle.base_mlp,
+            base_mlp_bytes=parent_bundle.base_mlp_bytes,
+            components=[comp],
+            metadata={"max_iter": max_iter, "max_depth": max_depth, "log1p": use_log},
+        )
+        raw_pred = hgb.predict(x_va_raw)
+        preds = np.maximum(0.0, np.expm1(np.clip(raw_pred, 0.0, 12.0)) if use_log else raw_pred)
+        rec = _make_record(
+            cid,
+            comp.family,
+            {"max_iter": max_iter, "max_depth": max_depth, "log1p": use_log},
+            bundle,
+            preds,
+            feat_time + (time.perf_counter() - t1),
+        )
+        records.append(rec)
+        hgb_records[cid] = rec
+
+    mlp_bundle: HybridBundle | None = None
+    mlp_preds: np.ndarray | None = None
+    if (time.perf_counter() - t_start) < cpu_budget_s:
+        t1 = time.perf_counter()
+        mlp, mlp_bytes = _fit_continued_mlp(parent_bundle, x_train, y_train, 1, 0.3)
+        mlp_bundle = HybridBundle(
+            dataset_key="B",
+            task="regression",
+            family="base_mlp",
+            round_index=round_index,
+            base_mlp=mlp,
+            base_mlp_bytes=mlp_bytes,
+            components=[HybridComponent(name="base_mlp", family="base_mlp", weight=1.0)],
+            metadata={"epochs": 1, "lr_mult": 0.3},
+        )
+        mlp_preds = predict_batch(mlp_bundle, x_val)
+        records.append(
+            _make_record(
+                "b_mlp_e1",
+                "base_mlp",
+                {"epochs": 1, "lr_mult": 0.3},
+                mlp_bundle,
+                mlp_preds,
+                time.perf_counter() - t1,
+            )
+        )
+
+    parent_preds = predict_batch(parent_bundle, x_val)
+    anchor_bundle = mlp_bundle if mlp_bundle is not None else parent_bundle
+    anchor_preds = mlp_preds if mlp_preds is not None else parent_preds
+
+    if hgb_records and ridge_records:
+        best_log = hgb_records.get("b_hgb_log1p_d4") or next(iter(hgb_records.values()))
+        best_ridge = min(ridge_records.values(), key=lambda r: _rmse(r["val_preds"], y_val))
+        for cid, w_hgb, w_ridge, w_anc in (
+            ("b_ens_log_ridge_mlp", 0.55, 0.25, 0.20),
+            ("b_ens_log_ridge_heavy", 0.70, 0.20, 0.10),
+        ):
+            comps = [
+                copy.copy(best_log["model_obj"].components[0]),
+                copy.copy(best_ridge["model_obj"].components[0]),
+                HybridComponent(name="base_mlp", family="base_mlp", weight=w_anc),
+            ]
+            comps[0].weight = w_hgb
+            comps[1].weight = w_ridge
+            ens_bundle = HybridBundle(
+                dataset_key="B",
+                task="regression",
+                family="ensemble",
+                round_index=round_index,
+                base_mlp=anchor_bundle.base_mlp,
+                base_mlp_bytes=anchor_bundle.base_mlp_bytes,
+                components=_normalize_components(comps),
+                metadata={"weights": [w_hgb, w_ridge, w_anc]},
+            )
+            preds = np.maximum(
+                0.0, w_hgb * best_log["val_preds"] + w_ridge * best_ridge["val_preds"] + w_anc * anchor_preds
+            )
+            records.append(
+                _make_record(
+                    cid,
+                    "ensemble",
+                    {"hgb": best_log["candidate_id"], "ridge": best_ridge["candidate_id"]},
+                    ens_bundle,
+                    preds,
+                    0.001,
+                )
+            )
+        if "b_hgb_mse_d4" in hgb_records:
+            h_mse = hgb_records["b_hgb_mse_d4"]
+            comps = [
+                copy.copy(best_log["model_obj"].components[0]),
+                copy.copy(h_mse["model_obj"].components[0]),
+                copy.copy(best_ridge["model_obj"].components[0]),
+                HybridComponent(name="base_mlp", family="base_mlp", weight=0.15),
+            ]
+            comps[0].weight = 0.45
+            comps[1].weight = 0.25
+            comps[2].weight = 0.15
+            ens_bundle = HybridBundle(
+                dataset_key="B",
+                task="regression",
+                family="ensemble",
+                round_index=round_index,
+                base_mlp=anchor_bundle.base_mlp,
+                base_mlp_bytes=anchor_bundle.base_mlp_bytes,
+                components=_normalize_components(comps),
+                metadata={"weights": [0.45, 0.25, 0.15, 0.15]},
+            )
+            preds = np.maximum(
+                0.0,
+                0.45 * best_log["val_preds"]
+                + 0.25 * h_mse["val_preds"]
+                + 0.15 * best_ridge["val_preds"]
+                + 0.15 * anchor_preds,
+            )
+            records.append(
+                _make_record("b_ens_hgb_mix", "ensemble", {"type": "log+mse+ridge+mlp"}, ens_bundle, preds, 0.001)
+            )
+
+    if records:
+        best_single = min(records, key=lambda r: _rmse(r["val_preds"], y_val))
+        for alpha in (0.7, 0.5):
+            cid = f"b_blend_parent_{int(alpha * 100)}"
+            blended = blend_bundles(best_single["model_obj"], parent_bundle, alpha, candidate_id=cid)
+            preds = np.maximum(0.0, alpha * best_single["val_preds"] + (1.0 - alpha) * parent_preds)
+            records.append(
+                _make_record(
+                    cid,
+                    "ensemble",
+                    {"base": best_single["candidate_id"], "alpha": alpha, "anchor": "parent"},
+                    blended,
+                    preds,
+                    0.001,
+                )
+            )
+    return records
+
+
+def _race_task_c(
+    round_index: int,
+    parent_bundle: HybridBundle,
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_val: np.ndarray,
+    y_val: np.ndarray,
+    cpu_budget_s: float,
+    seed: int,
+) -> list[dict[str, Any]]:
+    t_start = time.perf_counter()
+    records: list[dict[str, Any]] = []
+
+    t0 = time.perf_counter()
+    transformer = TaskCFeatureTransformer(seed=seed).fit(x_train)
+    x_tr_hgb = transformer.transform_hgb(x_train)
+    x_va_hgb = transformer.transform_hgb(x_val)
+    x_tr_quad = transformer.transform_quad(x_train)
+    x_va_quad = transformer.transform_quad(x_val)
+    feat_time = time.perf_counter() - t0
+
+    w_low = np.where(y_train < 105.0, 1.8, 1.0)
+    ridge_records: dict[str, dict[str, Any]] = {}
+    for cid, alpha, weights in (
+        ("c_ridge_quad_a100", 100.0, None),
+        ("c_ridge_quad_low", 100.0, w_low),
+    ):
+        if time.perf_counter() - t_start > cpu_budget_s:
+            break
+        t1 = time.perf_counter()
+        ridge = Ridge(alpha=alpha, random_state=seed)
+        ridge.fit(x_tr_quad, y_train, sample_weight=weights)
+        comp = HybridComponent(
+            name=cid,
+            family="ridge",
+            weight=1.0,
+            estimator=ridge,
+            transformer=transformer,
+            transform_mode="quad",
+            coef=ridge.coef_.copy(),
+            intercept=float(ridge.intercept_),
+        )
+        bundle = HybridBundle(
+            dataset_key="C",
+            task="regression",
+            family="ridge",
+            round_index=round_index,
+            base_mlp=parent_bundle.base_mlp,
+            base_mlp_bytes=parent_bundle.base_mlp_bytes,
+            components=[comp],
+            metadata={"alpha": alpha, "n_regimes": transformer.n_regimes_},
+        )
+        preds = np.maximum(0.0, x_va_quad @ comp.coef + float(comp.intercept))
+        rec = _make_record(
+            cid,
+            "ridge",
+            {"alpha": alpha, "n_regimes": transformer.n_regimes_},
+            bundle,
+            preds,
+            feat_time + (time.perf_counter() - t1),
+        )
+        records.append(rec)
+        ridge_records[cid] = rec
+
+    n_iter = 100 if len(x_train) > 50000 else 120
+    min_leaf = min(50, max(5, len(x_train) // 10))
+    hgb_records: dict[str, dict[str, Any]] = {}
+    for cid, use_log, weights in (
+        ("c_hgb_mse", False, None),
+        ("c_hgb_log1p", True, None),
+        ("c_hgb_low_w", False, w_low),
+    ):
+        est_fit_s = 1.4 if len(x_train) > 50000 else 0.4
+        if hgb_records and (time.perf_counter() - t_start + est_fit_s) > cpu_budget_s:
+            break
+        t1 = time.perf_counter()
+        hgb = HistGradientBoostingRegressor(
+            max_iter=n_iter,
+            max_depth=5,
+            learning_rate=0.07,
+            min_samples_leaf=min_leaf,
+            l2_regularization=2.0,
+            random_state=seed,
+        )
+        y_fit = np.log1p(y_train) if use_log else y_train
+        hgb.fit(x_tr_hgb, y_fit, sample_weight=weights)
+        comp = HybridComponent(
+            name=cid,
+            family="hgb_log1p" if use_log else "hgb",
+            weight=1.0,
+            estimator=hgb,
+            transformer=transformer,
+            target_transform="log1p" if use_log else "identity",
+            transform_mode="hgb",
+        )
+        bundle = HybridBundle(
+            dataset_key="C",
+            task="regression",
+            family=comp.family,
+            round_index=round_index,
+            base_mlp=parent_bundle.base_mlp,
+            base_mlp_bytes=parent_bundle.base_mlp_bytes,
+            components=[comp],
+            metadata={"max_iter": n_iter, "log1p": use_log, "low_weighted": weights is not None},
+        )
+        raw_pred = hgb.predict(x_va_hgb)
+        preds = np.maximum(0.0, np.expm1(np.clip(raw_pred, 0.0, 10.0)) if use_log else raw_pred)
+        rec = _make_record(
+            cid,
+            comp.family,
+            {"max_iter": n_iter, "log1p": use_log, "low_weighted": weights is not None},
+            bundle,
+            preds,
+            feat_time + (time.perf_counter() - t1),
+        )
+        records.append(rec)
+        hgb_records[cid] = rec
+
+    parent_preds = predict_batch(parent_bundle, x_val)
+
+    def _build_c_ens(cid: str, weighted_recs: list[tuple[dict[str, Any], float]], mlp_w: float) -> None:
+        comps = []
+        preds = mlp_w * parent_bundle.base_mlp.predict(x_val)
+        for rec, w in weighted_recs:
+            c = copy.copy(rec["model_obj"].components[0])
+            c.weight = w
+            comps.append(c)
+            preds = preds + w * rec["val_preds"]
+        if mlp_w > 0:
+            comps.append(HybridComponent(name="base_mlp", family="base_mlp", weight=mlp_w))
+        ens_bundle = HybridBundle(
+            dataset_key="C",
+            task="regression",
+            family="ensemble",
+            round_index=round_index,
+            base_mlp=parent_bundle.base_mlp,
+            base_mlp_bytes=parent_bundle.base_mlp_bytes,
+            components=_normalize_components(comps),
+            metadata={"candidate_id": cid, "n_regimes": transformer.n_regimes_},
+        )
+        records.append(
+            _make_record(
+                cid,
+                "ensemble",
+                {"components": [c.name for c in ens_bundle.components]},
+                ens_bundle,
+                np.maximum(0.0, preds),
+                0.002,
+            )
+        )
+
+    r_std = ridge_records.get("c_ridge_quad_a100")
+    r_low = ridge_records.get("c_ridge_quad_low") or r_std
+    h_mse = hgb_records.get("c_hgb_mse")
+    h_log = hgb_records.get("c_hgb_log1p")
+    h_low = hgb_records.get("c_hgb_low_w")
+
+    if h_mse and h_log and r_std:
+        _build_c_ens("c_ens_balanced", [(h_mse, 0.35), (h_log, 0.25), (r_std, 0.25)], 0.15)
+        _build_c_ens("c_ens_tail_safe", [(h_mse, 0.25), (h_log, 0.35), (r_low, 0.25)], 0.15)
+    if h_mse and h_log and h_low and r_low:
+        _build_c_ens("c_ens_low_tail", [(h_mse, 0.25), (h_log, 0.25), (h_low, 0.15), (r_low, 0.20)], 0.15)
+    if h_mse and r_std:
+        _build_c_ens("c_ens_hgb_ridge_mlp", [(h_mse, 0.50), (r_std, 0.30)], 0.20)
+    if h_log and r_std:
+        _build_c_ens("c_ens_log_ridge_mlp", [(h_log, 0.50), (r_std, 0.30)], 0.20)
+
+    if records:
+        best = min(records, key=lambda r: _rmse(r["val_preds"], y_val))
+        for alpha in (0.7, 0.5):
+            cid = f"c_blend_parent_{int(alpha * 100)}"
+            blended = blend_bundles(best["model_obj"], parent_bundle, alpha, candidate_id=cid)
+            preds = np.maximum(0.0, alpha * best["val_preds"] + (1.0 - alpha) * parent_preds)
+            records.append(
+                _make_record(
+                    cid,
+                    "ensemble",
+                    {"base": best["candidate_id"], "alpha": alpha, "anchor": "parent"},
+                    blended,
+                    preds,
+                    0.001,
+                )
+            )
+    return records
+
+
+def race_candidates(
+    dataset_key: str,
+    round_index: int,
+    parent_bundle: HybridBundle,
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    meta_train: list[dict[str, Any] | None] | None,
+    x_val: np.ndarray,
+    y_val: np.ndarray,
+    meta_val: list[dict[str, Any] | None] | None = None,
+    *,
+    cpu_budget_s: float = 4.0,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Train and evaluate candidate models within budget; return list of candidate records."""
+    del meta_train, meta_val  # Never rely on meta fields for training or prediction.
+    if dataset_key not in TASKS:
+        raise ValueError(f"unsupported dataset_key: {dataset_key!r}")
+    x_tr = np.asarray(x_train, dtype=np.float64)
+    x_va = np.asarray(x_val, dtype=np.float64)
+    y_tr = np.asarray(y_train)
+    y_va = np.asarray(y_val)
+    if not len(x_tr) or not len(x_va):
+        raise ValueError("train and validation matrices must be non-empty")
+
+    if dataset_key == "A":
+        return _race_task_a(round_index, parent_bundle, x_tr, y_tr, x_va, y_va, cpu_budget_s, seed)
+    if dataset_key == "B":
+        return _race_task_b(round_index, parent_bundle, x_tr, y_tr, x_va, y_va, cpu_budget_s, seed)
+    return _race_task_c(round_index, parent_bundle, x_tr, y_tr, x_va, y_va, cpu_budget_s, seed)
+
+
+def bundle_sha256(directory: str | Path, paths: list[str]) -> str:
+    """Compute combined deterministic SHA-256 over serialized checkpoint paths."""
+    digest = hashlib.sha256()
+    base = Path(directory)
+    for rel in sorted(paths):
+        digest.update(rel.encode("utf-8"))
+        digest.update((base / rel).read_bytes())
+    return digest.hexdigest()

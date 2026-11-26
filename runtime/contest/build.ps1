@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $SdkArchive,
     [Parameter(Mandatory)] [string] $OfficialBaselines,
     [Parameter(Mandatory)] [string] $OutputTar,
-    [string] $Tag = 'zhixun-harness:1.0.4-h0-v9-test'
+    [string] $Tag = 'zhixun-harness:1.0.4-v12'
 )
 
 $ErrorActionPreference = 'Stop'
