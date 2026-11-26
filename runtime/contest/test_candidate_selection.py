@@ -77,6 +77,27 @@ class V12GatingSelectionTest(unittest.TestCase):
         res_c_bad = v12_gate("C", p_eval_c, c_eval_c_bad, baseline_eval=p_eval_c)
         self.assertEqual(res_c_bad["decision"], "keep_current")
 
+    def test_v13_entity_group_mean_and_worst_entity_guards(self):
+        # Simulate 3 engines/bearings where global row RMSE improves slightly,
+        # but one entity blows up (+40% RMSE) -> blocked by entity_regressed guard.
+        y_val = np.full(300, 100.0)
+        groups = ["E1"] * 30 + ["E2"] * 30 + ["E3"] * 240
+        p_pred = y_val + 20.0
+        c_pred = np.concatenate([
+            np.full(30, 100.0 + 18.0),
+            np.full(30, 100.0 + 35.0),  # +75% on E2 (> +8.0 / +12%)
+            np.full(240, 100.0 + 10.0),  # Dominates row-weighted RMSE (15.33 < 20.0)
+        ])
+        p_eval = compute_validation_metrics("B", p_pred, y_val, group_keys=groups)
+        c_eval = compute_validation_metrics("B", c_pred, y_val, group_keys=groups)
+        self.assertLess(c_eval["metrics"]["rmse"], p_eval["metrics"]["rmse"])
+        res = v12_gate("B", p_eval, c_eval, entity_count=3, baseline_eval=p_eval)
+        self.assertEqual(res["decision"], "keep_current")
+        self.assertTrue(
+            res["primary_reason"] in ("entity_group_mean_regressed", "entity_regressed:E2"),
+            msg=res["primary_reason"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
