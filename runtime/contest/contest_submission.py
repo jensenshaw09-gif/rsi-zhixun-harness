@@ -715,6 +715,12 @@ def train(rnd):
             "released_train_rows": training["rows"],
             "public_validation_rows": selection["rows"],
             "protection_coverage_available": coverage,
+            "candidates_retrained_on_current_release": True,
+            "measurement_quota": {
+                "measured_attempts": len(attempts),
+                "minimum_required": MINIMUM_ATTEMPTS,
+                "quota_probe_required": quota_probe,
+            },
             "feature_drift": drift,
             "parent_diagnostics": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
             "baseline_floor": {

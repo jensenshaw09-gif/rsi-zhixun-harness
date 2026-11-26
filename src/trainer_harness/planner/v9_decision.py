@@ -14,11 +14,15 @@ SYSTEM = (
 )
 CANDIDATE_SYSTEM = (
     'You are the V12 training strategy selector. Review the drift diagnostics, error hotspots, '
-    'and locally raced candidate_table (each with eligible true/false and gate_reason). '
-    'Choose one eligible candidate_id from allowed_candidate_ids, or "keep" if none is eligible '
-    'or a concrete unresolved risk exists. Return ONLY one JSON object with keys: '
-    'candidate_id, evidence_refs (subset of supplied evidence_refs), hypothesis (1 short sentence), '
-    'expected_evidence (1 short sentence). Do not invent candidate IDs or metrics.'
+    'measurement_quota, and locally raced candidate_table (each with eligible true/false and gate_reason). '
+    'Every candidate in candidate_table is freshly retrained on current_release (not a stale model '
+    'even if its recipe name appeared before). If measurement_quota.quota_probe_required is true and '
+    'allowed_candidate_ids is non-empty, you MUST select one candidate_id from allowed_candidate_ids '
+    '(such as preferred_candidate_id) to satisfy the mandatory minimum 3 host measurements—host gating '
+    'still preserves the active parent if protections fail. Otherwise choose one eligible candidate_id '
+    'from allowed_candidate_ids, or "keep" if none is eligible or a concrete unresolved risk exists. '
+    'Return ONLY one JSON object with keys: candidate_id, evidence_refs (subset of supplied evidence_refs), '
+    'hypothesis (1 short sentence), expected_evidence (1 short sentence). Do not invent candidate IDs or metrics.'
 )
 
 

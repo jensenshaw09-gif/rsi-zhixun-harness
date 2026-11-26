@@ -324,6 +324,42 @@ class V12HarnessTests(unittest.TestCase):
                     submission.train(rnd)
                 rnd.finish.assert_not_called()
 
+    def test_prompt_exposes_quota_probe_and_retrain_flags(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work = tmp_path / "workspace"
+            work.mkdir()
+            prev = tmp_path / "prev"
+            prev.mkdir()
+            _write_dummy_mlp(prev / BASE_CHECKPOINT_FILENAME, "B")
+            base_sha = sha256(prev / BASE_CHECKPOINT_FILENAME)
+            tr_rows = _make_dummy_b_rows(120, seed=13)
+            va_rows = _make_dummy_b_rows(70, seed=14)
+            seen_ctx = {}
+
+            def capture_reply(ctx):
+                seen_ctx.update(ctx)
+                allowed = ctx.get("allowed_candidate_ids") or []
+                return json.dumps({
+                    "candidate_id": allowed[0] if allowed else "keep",
+                    "evidence_refs": ctx.get("evidence_refs", []),
+                    "hypothesis": "Capture prompt fields.",
+                    "expected_evidence": "Host checks protections.",
+                })
+
+            with (
+                patch.object(submission, "WORKSPACE", work),
+                patch.dict(submission.BASELINES, {"B": base_sha}),
+            ):
+                rnd = _make_round("B", prev, tr_rows, va_rows, round_index=1, model_reply_fn=capture_reply)
+                submission.train(rnd)
+                self.assertTrue(seen_ctx.get("candidates_retrained_on_current_release"))
+                quota = seen_ctx.get("measurement_quota")
+                self.assertIsInstance(quota, dict)
+                self.assertEqual(quota["measured_attempts"], 0)
+                self.assertEqual(quota["minimum_required"], submission.MINIMUM_ATTEMPTS)
+                self.assertIsInstance(quota["quota_probe_required"], bool)
+
 
 if __name__ == "__main__":
     unittest.main()
