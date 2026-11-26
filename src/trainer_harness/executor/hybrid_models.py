@@ -1671,13 +1671,13 @@ def _race_task_c(
     h_log = hgb_records.get("c_hgb_log1p")
 
     if h_mse and h_log and r_std:
-        _build_c_ens("c_ens_balanced", [(h_mse, 0.35), (h_log, 0.25), (r_std, 0.25)], 0.15)
-        _build_c_ens("c_ens_tail_safe", [(h_mse, 0.25), (h_log, 0.35), (r_low, 0.25)], 0.15)
-        _build_c_ens("c_ens_mse_log_mlp", [(h_mse, 0.40), (h_log, 0.35), (r_std, 0.15)], 0.10)
-    if h_mse and r_std:
-        _build_c_ens("c_ens_hgb_ridge_mlp", [(h_mse, 0.50), (r_std, 0.30)], 0.20)
+        _build_c_ens("c_ens_balanced", [(h_mse, 0.35), (h_log, 0.15), (r_std, 0.25)], 0.25)
+        _build_c_ens("c_ens_tail_safe", [(h_mse, 0.25), (h_log, 0.15), (r_std, 0.30)], 0.30)
+        _build_c_ens("c_ens_mlp_ridge_hgb", [(h_mse, 0.25), (r_std, 0.35)], 0.40)
     if h_log and r_std:
-        _build_c_ens("c_ens_log_ridge_mlp", [(h_log, 0.50), (r_std, 0.30)], 0.20)
+        _build_c_ens("c_ens_log_ridge_mlp", [(h_log, 0.35), (r_std, 0.35)], 0.30)
+    elif h_mse and r_std:
+        _build_c_ens("c_ens_hgb_ridge_mlp", [(h_mse, 0.30), (r_std, 0.35)], 0.35)
 
     if len(resid_records) >= 2:
         resid_records.sort(key=lambda r: _rmse(r["val_preds"], y_val))
