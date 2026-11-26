@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -397,6 +398,96 @@ class V12HarnessTests(unittest.TestCase):
                 for idx in range(min(10, len(va_rows))):
                     one = predict_one(reloaded, va_rows[idx]["inputs"])["outputs"]["value"]
                     np.testing.assert_allclose(one, float(batch_preds[idx]), atol=1e-12)
+
+    def test_v14_resolves_frozen_baseline_with_missing_state_and_artifacts(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work = tmp_path / "workspace"
+            work.mkdir()
+            # Official baseline in BASELINE_ROOT / pack_name / checkpoint.npz
+            packs = tmp_path / "official"
+            b_pack = packs / "cpu-b-rul-20261110-v1"
+            b_pack.mkdir(parents=True)
+            official_ckpt = b_pack / BASE_CHECKPOINT_FILENAME
+            _write_dummy_mlp(official_ckpt, "B")
+            official_sha = sha256(official_ckpt)
+
+            # Create a DIFFERENT stepped parent bundle (round 2) with no state and empty rnd.artifacts
+            prev2 = tmp_path / "prev2"
+            prev2.mkdir()
+            _write_dummy_mlp(prev2 / BASE_CHECKPOINT_FILENAME, "B")
+            stepped = submission.load_bundle("B", prev2)
+            stepped.base_mlp.meta["steps"] += 10
+            stepped.base_mlp.params["b2"] = stepped.base_mlp.params["b2"] + 50.0
+            stepped_dir = tmp_path / "stepped_dir"
+            stepped_paths = submission.save_bundle(
+                submission.HybridBundle(
+                    dataset_key="B",
+                    task="regression",
+                    family="base_mlp",
+                    round_index=1,
+                    base_mlp=stepped.base_mlp,
+                    components=[submission.HybridComponent(name="base_mlp", family="base_mlp", weight=1.0)],
+                ),
+                stepped_dir,
+            )
+            stepped_sha = sha256(stepped_dir / BASE_CHECKPOINT_FILENAME)
+            self.assertNotEqual(stepped_sha, official_sha)
+
+            tr_rows = _make_dummy_b_rows(120, seed=41)
+            va_rows = _make_dummy_b_rows(70, seed=42)
+            with (
+                patch.object(submission, "WORKSPACE", work),
+                patch.object(submission, "BASELINE_ROOT", packs),
+                patch.dict(submission.BASELINES, {"B": official_sha}),
+            ):
+                rnd = _make_round("B", stepped_dir, tr_rows, va_rows, round_index=2, checkpoint_paths=stepped_paths)
+                parent_bundle = submission.load_bundle("B", stepped_dir, baseline_dir=packs)
+                floor = submission._resolve_baseline_floor_bundle(
+                    rnd, work, parent_bundle, {"is_plain_base_mlp": True, "sha256": stepped_sha}, {}
+                )
+                self.assertEqual(hashlib.sha256(floor.base_mlp_bytes).hexdigest(), official_sha)
+
+    def test_v14_reopen_race_on_new_entity_and_tail_regression(self):
+        attempts = [{"round": 1}, {"round": 2}, {"round": 3}]
+        last_race = {
+            "result_bundle_sha256": "b1",
+            "train_sha256": "t1",
+            "validation_sha256": "v1",
+            "train_rows": 55_000,
+            "validation_rows": 10_000,
+            "released_entity_signatures": ["FD001/1", "FD001/2"],
+            "parent_nasa": 100_000.0,
+            "parent_low_rul_p95": 30.0,
+            "parent_group_rmse_max": 90.0,
+        }
+        identity = {"is_plain_base_mlp": False, "bundle_sha256": "b1"}
+        training = {"rows": 57_000, "sha256": "t2", "released_entity_signatures": ["FD001/1", "FD001/2"]}
+        selection = {"rows": 10_200, "sha256": "v2"}
+        parent_eval = {"metrics": {"nasa_mean": 102_000.0, "low_rul_positive_error_p95": 31.0, "group_rmse_max": 92.0}}
+
+        skip, new_ent, tail_reg = submission._should_skip_race(
+            attempts, 4, last_race, identity, training, selection, parent_eval
+        )
+        self.assertTrue(skip)
+        self.assertFalse(new_ent)
+        self.assertFalse(tail_reg)
+
+        # New entity signature reopens racing even with <15% row growth.
+        training_new_ent = {**training, "released_entity_signatures": ["FD001/1", "FD001/2", "FD003/73"]}
+        skip_ent, new_ent_flag, _ = submission._should_skip_race(
+            attempts, 4, last_race, identity, training_new_ent, selection, parent_eval
+        )
+        self.assertFalse(skip_ent)
+        self.assertTrue(new_ent_flag)
+
+        # Parent tail regression (>5% NASA increase) also reopens racing.
+        regressed_eval = {"metrics": {"nasa_mean": 106_000.0, "low_rul_positive_error_p95": 31.0, "group_rmse_max": 92.0}}
+        skip_tail, _, tail_flag = submission._should_skip_race(
+            attempts, 4, last_race, identity, training, selection, regressed_eval
+        )
+        self.assertFalse(skip_tail)
+        self.assertTrue(tail_flag)
 
 
 if __name__ == "__main__":

@@ -13,8 +13,11 @@ COPY --from=dependencies /opt/harness.py /app/harness.py
 COPY src/trainer_harness /app/src/trainer_harness
 COPY runtime/contest/contest_submission.py /app/contest_submission.py
 COPY --from=official_baselines /cpu-a-guide-20261110-v1/baselines /opt/official-baselines/cpu-a-guide-20261110-v1/baselines
+COPY --from=official_baselines /cpu-a-guide-20261110-v1/checkpoint.npz /opt/official-baselines/cpu-a-guide-20261110-v1/checkpoint.npz
 COPY --from=official_baselines /cpu-b-rul-20261110-v1/baselines /opt/official-baselines/cpu-b-rul-20261110-v1/baselines
+COPY --from=official_baselines /cpu-b-rul-20261110-v1/checkpoint.npz /opt/official-baselines/cpu-b-rul-20261110-v1/checkpoint.npz
 COPY --from=official_baselines /cpu-c-guide-20261110-v1/baselines /opt/official-baselines/cpu-c-guide-20261110-v1/baselines
+COPY --from=official_baselines /cpu-c-guide-20261110-v1/checkpoint.npz /opt/official-baselines/cpu-c-guide-20261110-v1/checkpoint.npz
 ENV PYTHONPATH=/app/src:/opt/harness-deps PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BASELINE_CPU_THREADS=1 LOKY_MAX_CPU_COUNT=1 HOME=/tmp
 WORKDIR /app

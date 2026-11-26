@@ -376,10 +376,11 @@ def _host_primary(rnd, submitted):
 
 
 def _resolve_baseline_floor_bundle(rnd, root, parent_bundle, identity, state):
-    if identity["is_plain_base_mlp"] and identity["sha256"] == BASELINES[rnd.dataset_key]:
+    expected_sha = BASELINES[rnd.dataset_key]
+    if identity["is_plain_base_mlp"] and identity["sha256"] == expected_sha:
         return parent_bundle
     if parent_bundle.base_mlp_bytes is not None:
-        if hashlib.sha256(parent_bundle.base_mlp_bytes).hexdigest() == BASELINES[rnd.dataset_key]:
+        if hashlib.sha256(parent_bundle.base_mlp_bytes).hexdigest() == expected_sha:
             return HybridBundle(
                 dataset_key=rnd.dataset_key,
                 task=CONTRACTS[rnd.dataset_key][0],
@@ -395,7 +396,23 @@ def _resolve_baseline_floor_bundle(rnd, root, parent_bundle, identity, state):
         floor_dir = root / "baseline-floor"
         if not floor_dir.exists():
             restored = rnd.restore_artifact(baseline_id, floor_dir)
-            return load_bundle(rnd.dataset_key, restored, baseline_dir=BASELINE_ROOT)
+            restored_bundle = load_bundle(rnd.dataset_key, restored, baseline_dir=BASELINE_ROOT)
+            if (
+                restored_bundle.base_mlp_bytes is not None
+                and hashlib.sha256(restored_bundle.base_mlp_bytes).hexdigest() == expected_sha
+            ):
+                return restored_bundle
+
+    pack_name = {
+        "A": "cpu-a-guide-20261110-v1",
+        "B": "cpu-b-rul-20261110-v1",
+        "C": "cpu-c-guide-20261110-v1",
+    }[rnd.dataset_key]
+    for candidate_root in (BASELINE_ROOT, Path(r"D:\比赛资料\训练包及baseline")):
+        ckpt_path = candidate_root / pack_name / BASE_CHECKPOINT_FILENAME
+        if ckpt_path.is_file() and sha256(ckpt_path) == expected_sha:
+            return load_bundle(rnd.dataset_key, ckpt_path, baseline_dir=candidate_root)
+
     return HybridBundle(
         dataset_key=rnd.dataset_key,
         task=CONTRACTS[rnd.dataset_key][0],
@@ -406,6 +423,58 @@ def _resolve_baseline_floor_bundle(rnd, root, parent_bundle, identity, state):
         base_mlp_bytes=parent_bundle.base_mlp_bytes,
         metadata={"format": "contest.cpu-mlp.v1"},
     )
+
+
+def _should_skip_race(
+    attempts: list[dict[str, Any]],
+    round_index: int,
+    last_race: dict[str, Any],
+    identity: dict[str, Any],
+    training: dict[str, Any],
+    selection: dict[str, Any],
+    parent_eval: dict[str, Any],
+) -> tuple[bool, bool, bool]:
+    """Decide whether local candidate racing can skip, reopening on new entities or tail regression."""
+    same_parent_and_data = (
+        len(attempts) >= MINIMUM_ATTEMPTS
+        and last_race.get("result_bundle_sha256") == identity["bundle_sha256"]
+        and last_race.get("train_sha256") == training["sha256"]
+        and last_race.get("validation_sha256") == selection["sha256"]
+    )
+    prev_entities = set(last_race.get("released_entity_signatures") or [])
+    curr_entities = set(training.get("released_entity_signatures") or [])
+    new_entities_seen = bool(curr_entities - prev_entities) if curr_entities else False
+    pm_now = parent_eval["metrics"]
+    tail_regressed = (
+        (
+            last_race.get("parent_nasa") is not None
+            and pm_now.get("nasa_mean") is not None
+            and float(pm_now["nasa_mean"]) > float(last_race["parent_nasa"]) * 1.05
+        )
+        or (
+            last_race.get("parent_low_rul_p95") is not None
+            and pm_now.get("low_rul_positive_error_p95") is not None
+            and float(pm_now["low_rul_positive_error_p95"]) > float(last_race["parent_low_rul_p95"]) + 2.0
+        )
+        or (
+            last_race.get("parent_group_rmse_max") is not None
+            and pm_now.get("group_rmse_max") is not None
+            and float(pm_now["group_rmse_max"]) > float(last_race["parent_group_rmse_max"]) * 1.05
+        )
+    )
+    small_large_dataset_delta = (
+        len(attempts) >= MINIMUM_ATTEMPTS
+        and not identity["is_plain_base_mlp"]
+        and training["rows"] >= 50_000
+        and round_index < MAXIMUM_ATTEMPTS
+        and last_race.get("train_rows", 0) > 0
+        and last_race.get("validation_rows", 0) > 0
+        and training["rows"] < last_race["train_rows"] * 1.15
+        and selection["rows"] < last_race["validation_rows"] * 1.15
+        and not new_entities_seen
+        and not tail_regressed
+    )
+    return (same_parent_and_data or small_large_dataset_delta), new_entities_seen, tail_regressed
 
 
 def _clip_or_tiebreak_blend(dataset, alpha, cand_preds, parent_preds):
@@ -649,23 +718,15 @@ def train(rnd):
         race_budget = min(RACE_CPU_BUDGET_MAX, max(RACE_CPU_BUDGET_MIN, remaining_now * 0.15))
 
         last_race = state.get("last_race") or {}
-        same_parent_and_data = (
-            len(attempts) >= MINIMUM_ATTEMPTS
-            and last_race.get("result_bundle_sha256") == identity["bundle_sha256"]
-            and last_race.get("train_sha256") == training["sha256"]
-            and last_race.get("validation_sha256") == selection["sha256"]
+        skip_race, new_entities_seen, tail_regressed = _should_skip_race(
+            attempts,
+            rnd.round_index,
+            last_race,
+            identity,
+            training,
+            selection,
+            parent_eval,
         )
-        small_large_dataset_delta = (
-            len(attempts) >= MINIMUM_ATTEMPTS
-            and not identity["is_plain_base_mlp"]
-            and training["rows"] >= 50_000
-            and rnd.round_index < MAXIMUM_ATTEMPTS
-            and last_race.get("train_rows", 0) > 0
-            and last_race.get("validation_rows", 0) > 0
-            and training["rows"] < last_race["train_rows"] * 1.15
-            and selection["rows"] < last_race["validation_rows"] * 1.15
-        )
-        skip_race = same_parent_and_data or small_large_dataset_delta
 
         t_race_start = time.monotonic()
         if skip_race:
@@ -728,6 +789,10 @@ def train(rnd):
                 "train_rows": training["rows"],
                 "validation_sha256": selection["sha256"],
                 "validation_rows": selection["rows"],
+                "released_entity_signatures": list(training.get("released_entity_signatures") or []),
+                "parent_nasa": parent_eval["metrics"].get("nasa_mean"),
+                "parent_low_rul_p95": parent_eval["metrics"].get("low_rul_positive_error_p95"),
+                "parent_group_rmse_max": parent_eval["metrics"].get("group_rmse_max"),
             }
 
         evidence_refs = ["current_release"]

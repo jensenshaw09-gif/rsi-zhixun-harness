@@ -34,6 +34,7 @@ try {
         foreach ($task in @('A', 'B', 'C')) {
             Copy-Item -LiteralPath (Join-Path $packSource "configs/$task.json") -Destination (Join-Path $packTarget 'configs')
         }
+        Copy-Item -LiteralPath (Join-Path $baselines "$pack/checkpoint.npz") -Destination (Join-Path $baselineContext "$pack/checkpoint.npz")
     }
 
     docker buildx build --load --platform linux/amd64 --provenance=false --sbom=false `
