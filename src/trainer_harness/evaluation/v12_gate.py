@@ -360,7 +360,7 @@ def candidate_rank_key(task_id: str, candidate_entry: dict[str, Any]) -> tuple[A
     if task_id == "B":
         return (round(float(metrics["rmse"]), 10), round(float(metrics["mae"]), 10), candidate_entry["candidate_id"])
     nasa = max(0.0, float(metrics.get("nasa_mean", 0.0)))
-    c_score = float(metrics["rmse"]) + 1.0 * math.log1p(nasa)
+    c_score = float(metrics["rmse"]) + 2.5 * math.log1p(nasa)
     return (
         round(c_score, 6),
         round(float(metrics["rmse"]), 10),

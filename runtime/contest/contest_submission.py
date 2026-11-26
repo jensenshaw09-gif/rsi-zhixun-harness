@@ -430,6 +430,7 @@ def _clip_or_tiebreak_blend(dataset, alpha, cand_preds, parent_preds):
 def _evaluate_and_refine_candidates(
     dataset,
     parent_bundle,
+    parent_preds,
     parent_eval,
     baseline_eval,
     raw_candidates,
@@ -473,10 +474,22 @@ def _evaluate_and_refine_candidates(
             cid = f"{base_cand['candidate_id']}_p{int(round(alpha * 100))}"
             if cid in seen_ids:
                 continue
+            fast_preds = _clip_or_tiebreak_blend(dataset, alpha, base_cand["val_preds"], parent_preds)
+            fast_ev = compute_validation_metrics(dataset, fast_preds, y_val, group_keys=group_keys)
+            fast_decision = v12_gate(
+                dataset, parent_eval, fast_ev, entity_count=entity_count, baseline_eval=baseline_eval
+            )
+            if fast_decision["decision"] != "adopt_candidate":
+                continue
+            if best_eligible is not None and (
+                candidate_rank_key(dataset, {"candidate_id": cid, "eval": fast_ev})
+                >= candidate_rank_key(dataset, best_eligible)
+            ):
+                continue
             blended_bundle = blend_bundles(
                 base_cand["model_obj"], parent_bundle, alpha, candidate_id=cid
             )
-            # Evaluate actual post-normalization bundle predictions so component pruning cannot evade the gate.
+            # Re-verify actual post-normalization bundle predictions so component pruning cannot evade the gate.
             blend_preds = predict_batch(blended_bundle, x_va)
             ev = compute_validation_metrics(dataset, blend_preds, y_val, group_keys=group_keys)
             decision = v12_gate(
@@ -674,6 +687,7 @@ def train(rnd):
             evaluated = _evaluate_and_refine_candidates(
                 rnd.dataset_key,
                 parent_bundle,
+                parent_preds,
                 parent_eval,
                 baseline_eval,
                 raw_candidates,
