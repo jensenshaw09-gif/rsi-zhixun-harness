@@ -218,6 +218,40 @@ class HybridFeatureTests(unittest.TestCase):
         self.assertGreater(drift["mean_abs_z_shift"], 1.0)
         self.assertEqual(len(drift["top_shifted_features"]), 3)
 
+    def test_v15_transforms_and_scalar_parity(self):
+        rng = np.random.default_rng(15)
+        x_a = rng.normal(2.0, 1.5, (12, 128))
+        ta_z = TaskAFeatureTransformer(mode="sensor_z").fit(x_a)
+        mat_z = ta_z.transform(x_a)
+        self.assertEqual(mat_z.shape, (12, 128))
+        self.assertTrue(np.isfinite(mat_z).all())
+        for i in range(len(x_a)):
+            np.testing.assert_allclose(ta_z.transform_one_list(x_a[i].tolist()), mat_z[i], atol=1e-12)
+
+        b_rows = _make_dummy_b_rows(20, seed=15)
+        x_b, _, _, _ = extract_dataset("B", b_rows)
+        tb = TaskBFeatureTransformer().fit(x_b)
+        b_raw = tb.transform_v15_raw(x_b)
+        b_scaled = tb.transform_v15_scaled(x_b)
+        self.assertEqual(b_raw.shape, (20, 110))
+        self.assertEqual(b_scaled.shape, (20, 110))
+        self.assertTrue(np.isfinite(b_raw).all() and np.isfinite(b_scaled).all())
+        for i in range(len(x_b)):
+            np.testing.assert_allclose(tb.transform_v15_raw_list(x_b[i].tolist()), b_raw[i], atol=1e-12)
+            np.testing.assert_allclose(tb.transform_v15_scaled_list(x_b[i].tolist()), b_scaled[i], atol=1e-12)
+
+        c_rows = _make_dummy_c_rows(40, seed=15, n_regimes=3)
+        x_c, _, _, _ = extract_dataset("C", c_rows)
+        tc = TaskCFeatureTransformer(seed=42).fit(x_c)
+        c_hgb = tc.transform_hgb_hi(x_c)
+        c_quad = tc.transform_quad_hi(x_c)
+        self.assertEqual(c_hgb.shape, (40, 28))
+        self.assertEqual(c_quad.shape, (40, 49))
+        self.assertTrue(np.isfinite(c_hgb).all() and np.isfinite(c_quad).all())
+        for i in range(len(x_c)):
+            np.testing.assert_allclose(tc.transform_hgb_hi_list(x_c[i].tolist()), c_hgb[i], atol=1e-12)
+            np.testing.assert_allclose(tc.transform_quad_hi_list(x_c[i].tolist()), c_quad[i], atol=1e-12)
+
 
 class HybridModelTests(unittest.TestCase):
     def test_roundtrip_determinism_statelessness_and_partial_classes(self):
@@ -342,6 +376,89 @@ class HybridModelTests(unittest.TestCase):
         dt_c = time.perf_counter() - t0
         self.assertLess(best_c_rmse, base_rmse_c * 0.93)
         self.assertLess(dt_c, 8.0)
+
+    def test_v15_post_refiner_dimless_sqrt_and_batch_one_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # Task A: post_refiner roundtrip + blend clearing + predict_one == predict_batch parity
+            prev_a = tmp_path / "prev_a"
+            prev_a.mkdir()
+            _write_dummy_mlp(prev_a / BASE_CHECKPOINT_FILENAME, "A")
+            parent_a = load_bundle("A", prev_a)
+            tr_a = _make_dummy_a_rows(120, seed=101, classes=CLASSES)
+            va_a = _make_dummy_a_rows(30, seed=102, classes=CLASSES)
+            x_tr_a, y_tr_a, _, m_tr_a = extract_dataset("A", tr_a)
+            x_va_a, y_va_a, _, m_va_a = extract_dataset("A", va_a)
+            cands_a = race_candidates("A", 1, parent_a, x_tr_a, y_tr_a, m_tr_a, x_va_a, y_va_a, m_va_a, seed=42)
+            cand_ids_a = {c["candidate_id"] for c in cands_a}
+            self.assertIn("a_lr_sensor_z_c0.5", cand_ids_a)
+            pair_cands = [c for c in cands_a if c["model_obj"].post_refiner is not None]
+            self.assertGreaterEqual(len(pair_cands), 1)
+            for cand in pair_cands:
+                b = cand["model_obj"]
+                self.assertFalse(b.is_plain_base_mlp)
+                out_dir = tmp_path / f"roundtrip_{cand['candidate_id']}"
+                paths = save_bundle(b, out_dir)
+                self.assertIn(HYBRID_MODEL_FILENAME, paths)
+                reloaded = load_bundle("A", out_dir)
+                self.assertIsNotNone(reloaded.post_refiner)
+                self.assertEqual(tuple(reloaded.post_refiner["pair"]), tuple(b.post_refiner["pair"]))
+                batch_preds = predict_batch(reloaded, x_va_a)
+                np.testing.assert_allclose(batch_preds, cand["val_preds"], atol=1e-12)
+                for idx in range(len(va_a)):
+                    scores = [item["score"] for item in predict_one(reloaded, va_a[idx]["inputs"])["outputs"]]
+                    np.testing.assert_allclose(scores, batch_preds[idx], atol=1e-12)
+                blended = blend_bundles(reloaded, parent_a, 0.5, candidate_id="blend_clear")
+                self.assertIsNone(blended.post_refiner)
+                self.assertAlmostEqual(sum(c.weight for c in blended.components if not c.is_residual), 1.0, places=9)
+
+            # Task B: v15_raw/v15_scaled + target_transform="sqrt" roundtrip & parity
+            prev_b = tmp_path / "prev_b"
+            prev_b.mkdir()
+            _write_dummy_mlp(prev_b / BASE_CHECKPOINT_FILENAME, "B")
+            parent_b = load_bundle("B", prev_b)
+            tr_b = _make_dummy_b_rows(120, seed=201)
+            va_b = _make_dummy_b_rows(30, seed=202)
+            x_tr_b, y_tr_b, _, m_tr_b = extract_dataset("B", tr_b)
+            x_va_b, y_va_b, _, m_va_b = extract_dataset("B", va_b)
+            cands_b = race_candidates("B", 1, parent_b, x_tr_b, y_tr_b, m_tr_b, x_va_b, y_va_b, m_va_b, seed=42)
+            by_id_b = {c["candidate_id"]: c for c in cands_b}
+            self.assertIn("b_dimless_sqrt", by_id_b)
+            self.assertIn("b_dimless_ens", by_id_b)
+            for cid in ("b_dimless_sqrt", "b_dimless_ens"):
+                cand = by_id_b[cid]
+                out_dir = tmp_path / f"roundtrip_{cid}"
+                save_bundle(cand["model_obj"], out_dir)
+                reloaded = load_bundle("B", out_dir)
+                batch_preds = predict_batch(reloaded, x_va_b)
+                np.testing.assert_allclose(batch_preds, cand["val_preds"], atol=1e-12)
+                for idx in range(len(va_b)):
+                    one_val = predict_one(reloaded, va_b[idx]["inputs"])["outputs"]["value"]
+                    np.testing.assert_allclose(one_val, float(batch_preds[idx]), atol=1e-12)
+
+            # Task C: hgb_hi (28) / quad_hi (49) roundtrip & parity
+            prev_c = tmp_path / "prev_c"
+            prev_c.mkdir()
+            _write_dummy_mlp(prev_c / BASE_CHECKPOINT_FILENAME, "C")
+            parent_c = load_bundle("C", prev_c)
+            tr_c = _make_dummy_c_rows(120, seed=301, n_regimes=3)
+            va_c = _make_dummy_c_rows(30, seed=302, n_regimes=3)
+            x_tr_c, y_tr_c, _, m_tr_c = extract_dataset("C", tr_c)
+            x_va_c, y_va_c, _, m_va_c = extract_dataset("C", va_c)
+            cands_c = race_candidates("C", 1, parent_c, x_tr_c, y_tr_c, m_tr_c, x_va_c, y_va_c, m_va_c, seed=42)
+            cand_c = next(c for c in cands_c if c["candidate_id"] == "c_ens_balanced")
+            modes = {comp.transform_mode for comp in cand_c["model_obj"].components}
+            self.assertIn("hgb_hi", modes)
+            self.assertIn("quad_hi", modes)
+            out_dir_c = tmp_path / "roundtrip_c_ens"
+            save_bundle(cand_c["model_obj"], out_dir_c)
+            reloaded_c = load_bundle("C", out_dir_c)
+            batch_c = predict_batch(reloaded_c, x_va_c)
+            np.testing.assert_allclose(batch_c, cand_c["val_preds"], atol=1e-12)
+            for idx in range(len(va_c)):
+                one_c = predict_one(reloaded_c, va_c[idx]["inputs"])["outputs"]["value"]
+                np.testing.assert_allclose(one_c, float(batch_c[idx]), atol=1e-12)
 
 
 def _macro_f1_np(probs: np.ndarray, y: np.ndarray) -> float:

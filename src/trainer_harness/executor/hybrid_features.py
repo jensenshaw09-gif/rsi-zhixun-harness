@@ -217,10 +217,14 @@ def _fit_mean_scale(x: np.ndarray, *, min_scale: float = 1e-12) -> tuple[np.ndar
 
 
 class TaskAFeatureTransformer:
-    """SignedLog + training-fit StandardScaler for Task A (128 gas sensor features)."""
+    """SignedLog or Sensor-Z + training-fit StandardScaler for Task A (128 gas sensor features)."""
 
-    def __init__(self, clip_value: float = 15.0) -> None:
+    def __init__(self, clip_value: float = 15.0, mode: str = "signed_log") -> None:
+        mode_str = str(mode)
+        if mode_str not in ("signed_log", "sensor_z"):
+            raise ValueError(f"unsupported TaskAFeatureTransformer mode: {mode!r}")
         self.clip_value = float(clip_value)
+        self.mode = mode_str
         self.mean_: np.ndarray | None = None
         self.scale_: np.ndarray | None = None
 
@@ -233,28 +237,75 @@ class TaskAFeatureTransformer:
     def signed_log(x: np.ndarray) -> np.ndarray:
         return np.sign(x) * np.log1p(np.abs(x))
 
+    @staticmethod
+    def sensor_z(x: np.ndarray) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float64)
+        if arr.ndim == 2 and arr.shape[1] == 128:
+            x3 = arr.reshape(-1, 16, 8)
+            mean = x3.mean(axis=2, keepdims=True)
+            std = x3.std(axis=2, keepdims=True)
+            return ((x3 - mean) / (std + 1e-6)).reshape(-1, 128)
+        return TaskAFeatureTransformer.signed_log(arr)
+
+    def _base_transform(self, x: np.ndarray) -> np.ndarray:
+        if getattr(self, "mode", "signed_log") == "sensor_z":
+            return self.sensor_z(x)
+        return self.signed_log(x)
+
     def fit(self, x_train: np.ndarray) -> "TaskAFeatureTransformer":
         x = _validate_matrix(x_train, 128)
-        z = self.signed_log(x)
+        z = self._base_transform(x)
         self.mean_, self.scale_ = _fit_mean_scale(z)
+        self.__dict__.pop("_fast_cache", None)
         return self
 
     def transform(self, x: np.ndarray) -> np.ndarray:
         if self.mean_ is None or self.scale_ is None:
             raise ValueError("TaskAFeatureTransformer must be fitted before transform")
         arr = _validate_matrix(x, 128)
-        z = (self.signed_log(arr) - self.mean_) / self.scale_
+        z = (self._base_transform(arr) - self.mean_) / self.scale_
         return np.clip(z, -self.clip_value, self.clip_value)
 
     def transform_one_list(self, row: list[float]) -> list[float]:
         if self.mean_ is None or self.scale_ is None:
             raise ValueError("TaskAFeatureTransformer must be fitted before transform")
+        mode = getattr(self, "mode", "signed_log")
         cache = getattr(self, "_fast_cache", None)
         if cache is None:
-            cache = (self.mean_.tolist(), self.scale_.tolist(), self.clip_value, -self.clip_value)
+            cache = (mode, self.mean_.tolist(), self.scale_.tolist(), self.clip_value, -self.clip_value)
             self._fast_cache = cache
-        means, scales, hi, lo = cache
-        out: list[float] = []
+        cached_mode, means, scales, hi, lo = cache
+        if cached_mode == "sensor_z" and len(row) == 128:
+            base: list[float] = []
+            for g in range(16):
+                offset = g * 8
+                c0, c1, c2, c3, c4, c5, c6, c7 = row[offset : offset + 8]
+                g_mean = (c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7) / 8.0
+                d0 = c0 - g_mean
+                d1 = c1 - g_mean
+                d2 = c2 - g_mean
+                d3 = c3 - g_mean
+                d4 = c4 - g_mean
+                d5 = c5 - g_mean
+                d6 = c6 - g_mean
+                d7 = c7 - g_mean
+                denom = (
+                    math.sqrt((d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7) / 8.0)
+                    + 1e-6
+                )
+                base.extend(
+                    (d0 / denom, d1 / denom, d2 / denom, d3 / denom, d4 / denom, d5 / denom, d6 / denom, d7 / denom)
+                )
+            out: list[float] = []
+            for sx, m, s in zip(base, means, scales):
+                v = (sx - m) / s
+                if v > hi:
+                    v = hi
+                elif v < lo:
+                    v = lo
+                out.append(v)
+            return out
+        out = []
         for x, m, s in zip(row, means, scales):
             sx = math.log1p(abs(x))
             if x < 0.0:
@@ -269,21 +320,19 @@ class TaskAFeatureTransformer:
 
 
 class TaskBFeatureTransformer:
-    """H/V diff, log1p, and log-ratio feature builder for Task B (34 -> 102 features)."""
+    """H/V diff, log1p, log-ratio (102) and V15 dimensionless band-ratio (110) builder for Task B."""
 
     def __init__(self, clip_value: float = 15.0) -> None:
         self.clip_value = float(clip_value)
         self.mean_: np.ndarray | None = None
         self.scale_: np.ndarray | None = None
+        self.v15_mean_: np.ndarray | None = None
+        self.v15_scale_: np.ndarray | None = None
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state.pop("_fast_cache", None)
-        return state
-
-    def __getstate__(self) -> dict[str, Any]:
-        state = self.__dict__.copy()
-        state.pop("_fast_cache", None)
+        state.pop("_fast_cache_v15", None)
         return state
 
     @staticmethod
@@ -296,9 +345,30 @@ class TaskBFeatureTransformer:
         log_ratio = np.log((np.abs(horiz) + 1e-6) / (np.abs(vert) + 1e-6))
         return np.hstack((arr, diff, log_abs, log_ratio))
 
+    @staticmethod
+    def engineer_v15(x: np.ndarray) -> np.ndarray:
+        arr = _validate_matrix(x, 34)
+        horiz = arr[:, :17]
+        vert = arr[:, 17:]
+        diff = horiz - vert
+        log_abs = np.log1p(np.abs(arr))
+        log_ratio = np.log((np.abs(horiz) + 1e-6) / (np.abs(vert) + 1e-6))
+        h_bands = horiz[:, :3]
+        v_bands = vert[:, :3]
+        h_sum = np.maximum(np.sum(h_bands, axis=1, keepdims=True), 1e-8)
+        v_sum = np.maximum(np.sum(v_bands, axis=1, keepdims=True), 1e-8)
+        h_ratio = h_bands / h_sum
+        v_ratio = v_bands / v_sum
+        h_b3_b1 = np.log((np.abs(horiz[:, 2:3]) + 1e-6) / (np.abs(horiz[:, 0:1]) + 1e-6))
+        v_b3_b1 = np.log((np.abs(vert[:, 2:3]) + 1e-6) / (np.abs(vert[:, 0:1]) + 1e-6))
+        return np.hstack((arr, diff, log_abs, log_ratio, h_ratio, v_ratio, h_b3_b1, v_b3_b1))
+
     def fit(self, x_train: np.ndarray) -> "TaskBFeatureTransformer":
-        feats = self.engineer(x_train)
-        self.mean_, self.scale_ = _fit_mean_scale(feats)
+        feats_v15 = self.engineer_v15(x_train)
+        self.mean_, self.scale_ = _fit_mean_scale(feats_v15[:, :102])
+        self.v15_mean_, self.v15_scale_ = _fit_mean_scale(feats_v15)
+        self.__dict__.pop("_fast_cache", None)
+        self.__dict__.pop("_fast_cache_v15", None)
         return self
 
     def transform_raw(self, x: np.ndarray) -> np.ndarray:
@@ -310,6 +380,15 @@ class TaskBFeatureTransformer:
         feats = self.engineer(x)
         return np.clip((feats - self.mean_) / self.scale_, -self.clip_value, self.clip_value)
 
+    def transform_v15_raw(self, x: np.ndarray) -> np.ndarray:
+        return self.engineer_v15(x)
+
+    def transform_v15_scaled(self, x: np.ndarray) -> np.ndarray:
+        if self.v15_mean_ is None or self.v15_scale_ is None:
+            raise ValueError("TaskBFeatureTransformer must be fitted before transform_v15_scaled")
+        feats = self.engineer_v15(x)
+        return np.clip((feats - self.v15_mean_) / self.v15_scale_, -self.clip_value, self.clip_value)
+
     @staticmethod
     def transform_raw_list(row: list[float]) -> list[float]:
         horiz = row[:17]
@@ -319,15 +398,31 @@ class TaskBFeatureTransformer:
         log_ratio = [math.log((abs(h) + 1e-6) / (abs(v) + 1e-6)) for h, v in zip(horiz, vert)]
         return [*row, *diff, *log_abs, *log_ratio]
 
-    def transform_scaled_list(self, row: list[float]) -> list[float]:
-        if self.mean_ is None or self.scale_ is None:
-            raise ValueError("TaskBFeatureTransformer must be fitted before transform_scaled")
-        cache = getattr(self, "_fast_cache", None)
-        if cache is None:
-            cache = (self.mean_.tolist(), self.scale_.tolist(), self.clip_value, -self.clip_value)
-            self._fast_cache = cache
-        means, scales, hi, lo = cache
-        feats = self.transform_raw_list(row)
+    @staticmethod
+    def transform_v15_raw_list(row: list[float]) -> list[float]:
+        base = TaskBFeatureTransformer.transform_raw_list(row)
+        h0, h1, h2 = row[0], row[1], row[2]
+        v0, v1, v2 = row[17], row[18], row[19]
+        h_sum = max(h0 + h1 + h2, 1e-8)
+        v_sum = max(v0 + v1 + v2, 1e-8)
+        h_b3_b1 = math.log((abs(h2) + 1e-6) / (abs(h0) + 1e-6))
+        v_b3_b1 = math.log((abs(v2) + 1e-6) / (abs(v0) + 1e-6))
+        return [
+            *base,
+            h0 / h_sum,
+            h1 / h_sum,
+            h2 / h_sum,
+            v0 / v_sum,
+            v1 / v_sum,
+            v2 / v_sum,
+            h_b3_b1,
+            v_b3_b1,
+        ]
+
+    @staticmethod
+    def _scale_clip_list(
+        feats: list[float], means: list[float], scales: list[float], hi: float, lo: float
+    ) -> list[float]:
         out: list[float] = []
         for f, m, s in zip(feats, means, scales):
             v = (f - m) / s
@@ -337,6 +432,26 @@ class TaskBFeatureTransformer:
                 v = lo
             out.append(v)
         return out
+
+    def transform_scaled_list(self, row: list[float]) -> list[float]:
+        if self.mean_ is None or self.scale_ is None:
+            raise ValueError("TaskBFeatureTransformer must be fitted before transform_scaled")
+        cache = getattr(self, "_fast_cache", None)
+        if cache is None:
+            cache = (self.mean_.tolist(), self.scale_.tolist(), self.clip_value, -self.clip_value)
+            self._fast_cache = cache
+        means, scales, hi, lo = cache
+        return self._scale_clip_list(self.transform_raw_list(row), means, scales, hi, lo)
+
+    def transform_v15_scaled_list(self, row: list[float]) -> list[float]:
+        if self.v15_mean_ is None or self.v15_scale_ is None:
+            raise ValueError("TaskBFeatureTransformer must be fitted before transform_v15_scaled")
+        cache = getattr(self, "_fast_cache_v15", None)
+        if cache is None:
+            cache = (self.v15_mean_.tolist(), self.v15_scale_.tolist(), self.clip_value, -self.clip_value)
+            self._fast_cache_v15 = cache
+        means, scales, hi, lo = cache
+        return self._scale_clip_list(self.transform_v15_raw_list(row), means, scales, hi, lo)
 
 
 class TaskCFeatureTransformer:
@@ -415,6 +530,7 @@ class TaskCFeatureTransformer:
         self.sensor_scale_ = sensor_scale
         self.n_regimes_ = k
         self.regime_counts_ = tuple(counts)
+        self.__dict__.pop("_fast_cache", None)
         return self
 
     @staticmethod
@@ -441,6 +557,15 @@ class TaskCFeatureTransformer:
         s_clipped = np.clip(s_scaled, -self.clip_value, self.clip_value)
         return sensors_norm, s_clipped
 
+    @staticmethod
+    def _health_indicators(sensors_norm: np.ndarray) -> np.ndarray:
+        l2_norm = np.sqrt(np.mean(sensors_norm * sensors_norm, axis=1, keepdims=True))
+        abs_s = np.abs(sensors_norm)
+        top3_abs_mean = np.mean(np.sort(abs_s, axis=1)[:, -3:], axis=1, keepdims=True)
+        max_abs = np.max(abs_s, axis=1, keepdims=True)
+        s_mean = np.mean(sensors_norm, axis=1, keepdims=True)
+        return np.hstack((l2_norm, top3_abs_mean, max_abs, s_mean))
+
     def transform_hgb(self, x: np.ndarray) -> np.ndarray:
         """24 regime-normalized features: [sensors_norm(21), settings_scaled(3)]."""
         sensors_norm, s_clipped = self._normalized_parts(x)
@@ -450,6 +575,16 @@ class TaskCFeatureTransformer:
         """45 regime-normalized quadratic features for Ridge."""
         sensors_norm, s_clipped = self._normalized_parts(x)
         return np.hstack((sensors_norm, sensors_norm * sensors_norm, s_clipped))
+
+    def transform_hgb_hi(self, x: np.ndarray) -> np.ndarray:
+        """28 regime-normalized features: [sensors_norm(21), settings_scaled(3), hi(4)]."""
+        sensors_norm, s_clipped = self._normalized_parts(x)
+        return np.hstack((sensors_norm, s_clipped, self._health_indicators(sensors_norm)))
+
+    def transform_quad_hi(self, x: np.ndarray) -> np.ndarray:
+        """49 regime-normalized quadratic + HI features for Ridge."""
+        sensors_norm, s_clipped = self._normalized_parts(x)
+        return np.hstack((sensors_norm, sensors_norm * sensors_norm, s_clipped, self._health_indicators(sensors_norm)))
 
     def _fast_one_parts(self, row: list[float]) -> tuple[list[float], list[float]]:
         if (
@@ -509,6 +644,23 @@ class TaskCFeatureTransformer:
             s_clipped.append(v)
         return sensors_norm, s_clipped
 
+    @staticmethod
+    def _health_indicators_list(sensors_norm: list[float]) -> tuple[float, float, float, float]:
+        n = len(sensors_norm)
+        sq_sum = 0.0
+        s_sum = 0.0
+        abs_vals: list[float] = []
+        for v in sensors_norm:
+            sq_sum += v * v
+            s_sum += v
+            abs_vals.append(-v if v < 0.0 else v)
+        abs_vals.sort()
+        l2_norm = math.sqrt(sq_sum / n)
+        top3_abs_mean = (abs_vals[-1] + abs_vals[-2] + abs_vals[-3]) / 3.0
+        max_abs = abs_vals[-1]
+        s_mean = s_sum / n
+        return l2_norm, top3_abs_mean, max_abs, s_mean
+
     def transform_hgb_list(self, row: list[float]) -> list[float]:
         sensors_norm, s_clipped = self._fast_one_parts(row)
         return [*sensors_norm, *s_clipped]
@@ -516,6 +668,14 @@ class TaskCFeatureTransformer:
     def transform_quad_list(self, row: list[float]) -> list[float]:
         sensors_norm, s_clipped = self._fast_one_parts(row)
         return [*sensors_norm, *(v * v for v in sensors_norm), *s_clipped]
+
+    def transform_hgb_hi_list(self, row: list[float]) -> list[float]:
+        sensors_norm, s_clipped = self._fast_one_parts(row)
+        return [*sensors_norm, *s_clipped, *self._health_indicators_list(sensors_norm)]
+
+    def transform_quad_hi_list(self, row: list[float]) -> list[float]:
+        sensors_norm, s_clipped = self._fast_one_parts(row)
+        return [*sensors_norm, *(v * v for v in sensors_norm), *s_clipped, *self._health_indicators_list(sensors_norm)]
 
 
 def feature_drift_summary(x_train: np.ndarray, x_val: np.ndarray) -> dict[str, Any]:

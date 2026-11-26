@@ -34,6 +34,7 @@ for _env_key in (
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.model_selection import StratifiedKFold
 
 from .hybrid_features import (
     CLASSES,
@@ -235,11 +236,24 @@ class HybridComponent:
         if mlp_ov is not None and hasattr(mlp_ov, "_fast_mlp_cache"):
             mlp_ov = copy.copy(mlp_ov)
             mlp_ov.__dict__ = {k: v for k, v in mlp_ov.__dict__.items() if k != "_fast_mlp_cache"}
+        estimator = self.estimator
+        if (
+            estimator is not None
+            and self.coef is not None
+            and self.intercept is not None
+            and (
+                self.family == "ridge"
+                or (self.family == "logreg" and self.classes is not None)
+                or isinstance(estimator, Ridge)
+                or (isinstance(estimator, LogisticRegression) and self.classes is not None)
+            )
+        ):
+            estimator = None
         return {
             "name": self.name,
             "family": self.family,
             "weight": float(self.weight),
-            "estimator": self.estimator,
+            "estimator": estimator,
             "transformer": self.transformer,
             "target_transform": self.target_transform,
             "transform_mode": self.transform_mode,
@@ -267,6 +281,7 @@ class HybridBundle:
     components: list[HybridComponent] = field(default_factory=list)
     base_mlp_bytes: bytes | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    post_refiner: dict[str, Any] | None = None
 
     @property
     def is_plain_base_mlp(self) -> bool:
@@ -274,6 +289,7 @@ class HybridBundle:
             len(self.components) == 1
             and self.components[0].family == "base_mlp"
             and self.components[0].mlp_override is None
+            and self.post_refiner is None
         )
 
     def summary(self) -> dict[str, Any]:
@@ -347,9 +363,17 @@ def _transform_for_component(dataset_key: str, comp: HybridComponent, x: np.ndar
     if dataset_key == "B":
         if comp.transform_mode == "scaled":
             return comp.transformer.transform_scaled(x)
+        if comp.transform_mode == "v15_scaled":
+            return comp.transformer.transform_v15_scaled(x)
+        if comp.transform_mode == "v15_raw":
+            return comp.transformer.transform_v15_raw(x)
         return comp.transformer.transform_raw(x)
     if comp.transform_mode == "quad":
         return comp.transformer.transform_quad(x)
+    if comp.transform_mode == "quad_hi":
+        return comp.transformer.transform_quad_hi(x)
+    if comp.transform_mode == "hgb_hi":
+        return comp.transformer.transform_hgb_hi(x)
     return comp.transformer.transform_hgb(x)
 
 
@@ -369,10 +393,42 @@ def _predict_component(bundle: HybridBundle, comp: HybridComponent, x: np.ndarra
 
     if comp.target_transform == "log1p" and not comp.is_residual:
         pred = np.expm1(np.clip(raw, 0.0, 12.0))
+    elif comp.target_transform == "sqrt" and not comp.is_residual:
+        clamped = np.maximum(0.0, raw)
+        pred = clamped * clamped
     else:
         pred = raw
     arr = np.asarray(pred, dtype=np.float64)
     return arr if comp.is_residual else np.maximum(0.0, arr)
+
+
+def _apply_post_refiner_batch(out: np.ndarray, ref: dict[str, Any], arr: np.ndarray) -> np.ndarray:
+    c_a, c_b = int(ref["pair"][0]), int(ref["pair"][1])
+    if c_a == c_b or not (0 <= c_a < 6 and 0 <= c_b < 6):
+        return out
+    winners = np.argmax(out, axis=1)
+    mask = (winners == c_a) | (winners == c_b)
+    if not np.any(mask):
+        return out
+    temp = float(ref["temp"])
+    coef = np.asarray(ref["coef"], dtype=np.float64)
+    intercept = np.asarray(ref["intercept"], dtype=np.float64)
+    x_ref = ref["transformer"].transform(arr[mask])
+    s_a = x_ref @ coef[c_a] + float(intercept[c_a])
+    s_b = x_ref @ coef[c_b] + float(intercept[c_b])
+    z_a = temp * s_a
+    z_b = temp * s_b
+    m = np.maximum(z_a, z_b)
+    e_a = np.exp(z_a - m)
+    e_b = np.exp(z_b - m)
+    denom = e_a + e_b
+    p_a = e_a / denom
+    p_b = e_b / denom
+    out = out.copy()
+    mass = np.maximum(0.0, out[mask, c_a]) + np.maximum(0.0, out[mask, c_b])
+    out[mask, c_a] = mass * p_a
+    out[mask, c_b] = mass * p_b
+    return out
 
 
 def predict_batch(bundle: HybridBundle, x: np.ndarray) -> np.ndarray:
@@ -396,6 +452,8 @@ def predict_batch(bundle: HybridBundle, x: np.ndarray) -> np.ndarray:
             out += comp.weight * _predict_component(bundle, comp, arr)
 
     if bundle.dataset_key == "A":
+        if bundle.post_refiner is not None:
+            out = _apply_post_refiner_batch(out, bundle.post_refiner, arr)
         return _break_classification_ties(out)
     out = np.where(np.isfinite(out), np.maximum(0.0, out), 0.0)
     return out
@@ -481,9 +539,17 @@ def _transform_one_list(dataset_key: str, comp: HybridComponent, row: list[float
     if dataset_key == "B":
         if comp.transform_mode == "scaled":
             return comp.transformer.transform_scaled_list(row)
+        if comp.transform_mode == "v15_scaled":
+            return comp.transformer.transform_v15_scaled_list(row)
+        if comp.transform_mode == "v15_raw":
+            return comp.transformer.transform_v15_raw_list(row)
         return comp.transformer.transform_raw_list(row)
     if comp.transform_mode == "quad":
         return comp.transformer.transform_quad_list(row)
+    if comp.transform_mode == "quad_hi":
+        return comp.transformer.transform_quad_hi_list(row)
+    if comp.transform_mode == "hgb_hi":
+        return comp.transformer.transform_hgb_hi_list(row)
     return comp.transformer.transform_hgb_list(row)
 
 
@@ -540,6 +606,9 @@ def _predict_component_one(bundle: HybridBundle, comp: HybridComponent, row: lis
     if comp.target_transform == "log1p" and not comp.is_residual:
         clamped = 0.0 if raw < 0.0 else (12.0 if raw > 12.0 else raw)
         pred = math.expm1(clamped)
+    elif comp.target_transform == "sqrt" and not comp.is_residual:
+        clamped = raw if raw > 0.0 else 0.0
+        pred = clamped * clamped
     else:
         pred = raw
     if comp.is_residual:
@@ -548,6 +617,51 @@ def _predict_component_one(bundle: HybridBundle, comp: HybridComponent, row: lis
 
 
 _UNSET = object()
+
+
+def _apply_post_refiner_one(bundle: HybridBundle, acc: list[float], row_list: list[float]) -> list[float]:
+    ref = bundle.post_refiner
+    cache = getattr(bundle, "_fast_refiner_cache", None)
+    if cache is None or cache[0] is not ref:
+        c_a, c_b = int(ref["pair"][0]), int(ref["pair"][1])
+        temp = float(ref["temp"])
+        coef = np.asarray(ref["coef"], dtype=np.float64)
+        intercept = np.asarray(ref["intercept"], dtype=np.float64)
+        cache = (
+            ref,
+            c_a,
+            c_b,
+            temp,
+            coef[c_a].tolist(),
+            coef[c_b].tolist(),
+            float(intercept[c_a]),
+            float(intercept[c_b]),
+            ref["transformer"],
+        )
+        bundle._fast_refiner_cache = cache
+    _, c_a, c_b, temp, coef_a, coef_b, b_a, b_b, transformer = cache
+    if c_a == c_b or not (0 <= c_a < 6 and 0 <= c_b < 6):
+        return acc
+    winner = max(range(6), key=acc.__getitem__)
+    if winner != c_a and winner != c_b:
+        return acc
+    feats = transformer.transform_one_list(row_list)
+    s_a = sum(c * v for c, v in zip(coef_a, feats)) + b_a
+    s_b = sum(c * v for c, v in zip(coef_b, feats)) + b_b
+    z_a = temp * s_a
+    z_b = temp * s_b
+    m = z_a if z_a >= z_b else z_b
+    e_a = math.exp(z_a - m)
+    e_b = math.exp(z_b - m)
+    denom = e_a + e_b
+    p_a = e_a / denom
+    p_b = e_b / denom
+    va = acc[c_a] if acc[c_a] > 0.0 else 0.0
+    vb = acc[c_b] if acc[c_b] > 0.0 else 0.0
+    mass = va + vb
+    acc[c_a] = mass * p_a
+    acc[c_b] = mass * p_b
+    return acc
 
 
 def _break_ties_one_list(probs: list[float]) -> list[float]:
@@ -581,6 +695,8 @@ def predict_one(bundle: HybridBundle, inputs: Any) -> dict[str, Any]:
                 part = _predict_component_one(bundle, comp, row_list)
                 for j in range(6):
                     acc[j] += w * float(part[j])
+        if bundle.post_refiner is not None:
+            acc = _apply_post_refiner_one(bundle, acc, row_list)
         probs = _break_ties_one_list(acc)
         return {
             "outputs": [
@@ -635,6 +751,9 @@ def load_bundle(
         if payload.get("dataset_key") != dataset_key:
             raise ValueError("hybrid_model.pkl dataset_key mismatch")
         components = [HybridComponent.from_payload(item) for item in payload["components"]]
+        post_refiner = payload.get("post_refiner")
+        if post_refiner is not None:
+            post_refiner = dict(post_refiner)
         return HybridBundle(
             dataset_key=dataset_key,
             task=TASKS[dataset_key],
@@ -644,6 +763,7 @@ def load_bundle(
             components=components,
             base_mlp_bytes=raw_bytes,
             metadata=dict(payload.get("metadata", {})),
+            post_refiner=post_refiner,
         )
 
     return HybridBundle(
@@ -682,6 +802,10 @@ def save_bundle(bundle: HybridBundle, candidate_dir: str | Path) -> list[str]:
             "components": [comp.to_payload() for comp in bundle.components],
             "metadata": dict(sorted(bundle.metadata.items())),
         }
+        if bundle.post_refiner is not None:
+            payload["post_refiner"] = {
+                k: v for k, v in bundle.post_refiner.items() if not str(k).startswith("_")
+            }
         hybrid_path.write_bytes(pickle.dumps(payload, protocol=4))
         paths.append(HYBRID_MODEL_FILENAME)
     return paths
@@ -760,6 +884,7 @@ def blend_bundles(
         base_mlp_bytes=new_bundle.base_mlp_bytes,
         components=components,
         metadata={"blend_alpha": round(float(alpha), 4), "candidate_id": candidate_id or "blend"},
+        post_refiner=None,
     )
 
 
@@ -892,6 +1017,69 @@ def _anchored_bundle(
     )
 
 
+def _with_post_refiner(
+    base_bundle: HybridBundle,
+    post_refiner: dict[str, Any],
+    *,
+    family: str = "ensemble",
+    metadata_extra: dict[str, Any] | None = None,
+) -> HybridBundle:
+    meta = dict(base_bundle.metadata)
+    if metadata_extra:
+        meta.update(metadata_extra)
+    return HybridBundle(
+        dataset_key=base_bundle.dataset_key,
+        task=base_bundle.task,
+        family=family,
+        round_index=base_bundle.round_index,
+        base_mlp=base_bundle.base_mlp,
+        components=[copy.copy(c) for c in base_bundle.components],
+        base_mlp_bytes=base_bundle.base_mlp_bytes,
+        metadata=meta,
+        post_refiner=post_refiner,
+    )
+
+
+def _detect_train_oof_confused_pair(
+    x_tr_s: np.ndarray,
+    y_train: np.ndarray,
+    unique_cls: np.ndarray,
+    cls_counts: np.ndarray,
+    seed: int,
+) -> tuple[int, int] | None:
+    """Detect most-confused class pair strictly via StratifiedKFold OOF on training rows."""
+    min_cls_cnt = int(cls_counts.min()) if len(cls_counts) else 0
+    if len(unique_cls) < 2 or min_cls_cnt < 2:
+        return None
+    n_splits = min(5, min_cls_cnt)
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    y_onehot = np.zeros((len(y_train), 6), dtype=np.float64)
+    y_onehot[np.arange(len(y_train)), y_train] = 1.0
+    oof_pred = np.empty(len(y_train), dtype=np.int64)
+    present_mask = np.zeros(6, dtype=bool)
+    present_mask[unique_cls] = True
+    for tr_idx, va_idx in skf.split(x_tr_s, y_train):
+        oof_ridge = Ridge(alpha=1.0, random_state=seed)
+        oof_ridge.fit(x_tr_s[tr_idx], y_onehot[tr_idx])
+        scores = oof_ridge.predict(x_tr_s[va_idx])
+        scores[:, ~present_mask] = -np.inf
+        oof_pred[va_idx] = np.argmax(scores, axis=1)
+    conf = np.zeros((6, 6), dtype=np.int64)
+    for yt, yp in zip(y_train.tolist(), oof_pred.tolist()):
+        conf[yt, yp] += 1
+    best_pair: tuple[int, int] | None = None
+    best_err = 0
+    for idx_a in range(len(unique_cls)):
+        for idx_b in range(idx_a + 1, len(unique_cls)):
+            ca = int(unique_cls[idx_a])
+            cb = int(unique_cls[idx_b])
+            pair_err = int(conf[ca, cb] + conf[cb, ca])
+            if pair_err > best_err:
+                best_err = pair_err
+                best_pair = (ca, cb)
+    return best_pair
+
+
 def _race_task_a(
     round_index: int,
     parent_bundle: HybridBundle,
@@ -970,6 +1158,46 @@ def _race_task_a(
             records.append(rec)
             lr_records.append(rec)
 
+        if time.perf_counter() - t_start < cpu_budget_s:
+            t1 = time.perf_counter()
+            transformer_z = TaskAFeatureTransformer(mode="sensor_z").fit(x_train)
+            x_tr_z = transformer_z.transform(x_train)
+            lr_z = LogisticRegression(
+                C=0.5, class_weight="balanced", max_iter=500, solver="lbfgs", random_state=seed
+            )
+            lr_z.fit(x_tr_z, y_train)
+            comp_z = HybridComponent(
+                name="a_lr_sensor_z_c0.5",
+                family="logreg",
+                weight=0.95,
+                estimator=lr_z,
+                transformer=transformer_z,
+                coef=lr_z.coef_.copy(),
+                intercept=lr_z.intercept_.copy(),
+                classes=tuple(int(c) for c in lr_z.classes_),
+            )
+            bundle_z = _anchored_bundle(
+                dataset_key="A",
+                task="classification",
+                family="logreg",
+                round_index=round_index,
+                mlp_bundle=anchor_mlp,
+                convex_comps=[(comp_z, 0.95)],
+                base_weight=0.05,
+                metadata={"C": 0.5, "weighting": "balanced", "mode": "sensor_z", "base_mlp_weight": 0.05},
+            )
+            preds_z = predict_batch(bundle_z, x_val)
+            rec_z = _make_record(
+                "a_lr_sensor_z_c0.5",
+                "logreg",
+                {"C": 0.5, "class_weight": "balanced", "mode": "sensor_z"},
+                bundle_z,
+                preds_z,
+                time.perf_counter() - t1,
+            )
+            records.append(rec_z)
+            lr_records.append(rec_z)
+
         if len(x_train) >= 50 and (time.perf_counter() - t_start) < cpu_budget_s:
             recency = np.linspace(0.5, 1.5, len(x_train), dtype=np.float64)
             inv_freq = np.zeros(6, dtype=np.float64)
@@ -1015,6 +1243,7 @@ def _race_task_a(
                 records.append(rec)
                 lr_records.append(rec)
 
+    best_lr: dict[str, Any] | None = None
     if lr_records:
         lr_records.sort(key=lambda r: _macro_f1(r["val_preds"], y_val), reverse=True)
         best_lr = lr_records[0]
@@ -1054,6 +1283,76 @@ def _race_task_a(
                 0.001,
             )
         )
+
+    if len(unique_cls) >= 2 and (time.perf_counter() - t_start) < cpu_budget_s:
+        t1 = time.perf_counter()
+        cls_count_map = {int(c): int(n) for c, n in zip(unique_cls, cls_counts)}
+        oof_pair = _detect_train_oof_confused_pair(x_tr_s, y_train, unique_cls, cls_counts, seed)
+        has_03 = cls_count_map.get(0, 0) >= 10 and cls_count_map.get(3, 0) >= 10
+        primary_pair = oof_pair if oof_pair is not None else ((0, 3) if has_03 else None)
+
+        if primary_pair is not None:
+            y_onehot = np.zeros((len(y_train), 6), dtype=np.float64)
+            y_onehot[np.arange(len(y_train)), y_train] = 1.0
+            ridge_r1 = Ridge(alpha=1.0, random_state=seed).fit(x_tr_s, y_onehot)
+            ridge_r5 = Ridge(alpha=5.0, random_state=seed).fit(x_tr_s, y_onehot)
+            fit_wall = time.perf_counter() - t1
+
+            def _make_refiner(pair: tuple[int, int], est: Ridge) -> dict[str, Any]:
+                return {
+                    "pair": (int(pair[0]), int(pair[1])),
+                    "temp": 5.0,
+                    "coef": np.asarray(est.coef_, dtype=np.float64).copy(),
+                    "intercept": np.asarray(est.intercept_, dtype=np.float64).copy(),
+                    "transformer": transformer,
+                }
+
+            pair_specs: list[tuple[str, tuple[int, int]]] = [("", primary_pair)]
+            if has_03 and primary_pair != (0, 3):
+                pair_specs.append(("03", (0, 3)))
+
+            for suffix, pair in pair_specs:
+                mlp_cid = f"a_mlp_pair{suffix}_r1"
+                mlp_ref = _with_post_refiner(
+                    anchor_mlp,
+                    _make_refiner(pair, ridge_r1),
+                    family="ensemble",
+                    metadata_extra={"pair": list(pair), "ridge_alpha": 1.0, "temp": 5.0},
+                )
+                records.append(
+                    _make_record(
+                        mlp_cid,
+                        "ensemble",
+                        {"base": "anchor_mlp", "pair": list(pair), "ridge_alpha": 1.0, "temp": 5.0},
+                        mlp_ref,
+                        predict_batch(mlp_ref, x_val),
+                        fit_wall,
+                    )
+                )
+                if best_lr is not None:
+                    for r_tag, est, r_alpha in (("r1", ridge_r1, 1.0), ("r5", ridge_r5, 5.0)):
+                        lr_cid = f"a_lr_pair{suffix}_{r_tag}"
+                        lr_ref = _with_post_refiner(
+                            best_lr["model_obj"],
+                            _make_refiner(pair, est),
+                            family="ensemble",
+                            metadata_extra={
+                                "base": best_lr["candidate_id"],
+                                "pair": list(pair),
+                                "ridge_alpha": r_alpha,
+                                "temp": 5.0,
+                            },
+                        )
+                        records.append(
+                            _make_record(
+                                lr_cid,
+                                "ensemble",
+                                {"base": best_lr["candidate_id"], "pair": list(pair), "ridge_alpha": r_alpha, "temp": 5.0},
+                                lr_ref,
+                                predict_batch(lr_ref, x_val),
+                                fit_wall,
+                            )
+                        )
     return records
 
 
@@ -1092,6 +1391,8 @@ def _race_task_b(
     transformer = TaskBFeatureTransformer().fit(x_train)
     x_tr_raw = transformer.transform_raw(x_train)
     x_tr_s = transformer.transform_scaled(x_train)
+    x_tr_v15_raw = transformer.transform_v15_raw(x_train)
+    x_tr_v15_s = transformer.transform_v15_scaled(x_train)
     feat_time = time.perf_counter() - t0
 
     bins = np.clip(np.floor(y_train / 50.0).astype(np.int64), 0, 1000)
@@ -1173,6 +1474,119 @@ def _race_task_b(
         )
         records.append(rec)
         resid_records.append(rec)
+
+    # V15 dimensionless band-ratio candidates (110 features)
+    y_train_pos = np.maximum(0.0, y_train)
+    y_train_sqrt = np.sqrt(y_train_pos)
+    dimless_records: dict[str, dict[str, Any]] = {}
+    if time.perf_counter() - t_start < cpu_budget_s:
+        t1 = time.perf_counter()
+        ridge_sqrt = Ridge(alpha=100.0, random_state=seed)
+        ridge_sqrt.fit(x_tr_v15_s, y_train_sqrt)
+        comp_rsqrt = HybridComponent(
+            name="b_dimless_ridge_sqrt",
+            family="ridge",
+            weight=0.90,
+            estimator=ridge_sqrt,
+            transformer=transformer,
+            target_transform="sqrt",
+            transform_mode="v15_scaled",
+            coef=ridge_sqrt.coef_.copy(),
+            intercept=float(ridge_sqrt.intercept_),
+        )
+        bundle_rsqrt = _anchored_bundle(
+            dataset_key="B",
+            task="regression",
+            family="ensemble",
+            round_index=round_index,
+            mlp_bundle=mlp_bundle,
+            convex_comps=[(comp_rsqrt, 0.90)],
+            base_weight=0.10,
+            metadata={"alpha": 100.0, "target_transform": "sqrt", "transform_mode": "v15_scaled"},
+        )
+        rec_rsqrt = _make_record(
+            "b_dimless_ridge_sqrt",
+            "ridge",
+            {"alpha": 100.0, "target_transform": "sqrt", "features": 110},
+            bundle_rsqrt,
+            predict_batch(bundle_rsqrt, x_val),
+            feat_time + (time.perf_counter() - t1),
+        )
+        records.append(rec_rsqrt)
+        dimless_records["b_dimless_ridge_sqrt"] = rec_rsqrt
+
+    b_min_leaf = min(25, max(2, len(x_train) // 5))
+    for cid, t_mode_y, fam_name in (
+        ("b_dimless_sqrt", "sqrt", "hgb_sqrt"),
+        ("b_dimless_log1p", "log1p", "hgb_log1p"),
+    ):
+        if time.perf_counter() - t_start > cpu_budget_s:
+            break
+        t1 = time.perf_counter()
+        hgb_v15 = HistGradientBoostingRegressor(
+            loss="squared_error",
+            max_iter=150,
+            max_depth=4,
+            learning_rate=0.07,
+            min_samples_leaf=b_min_leaf,
+            l2_regularization=5.0,
+            random_state=seed,
+        )
+        y_fit = y_train_sqrt if t_mode_y == "sqrt" else np.log1p(y_train_pos)
+        hgb_v15.fit(x_tr_v15_raw, y_fit)
+        comp_v15 = HybridComponent(
+            name=cid,
+            family=fam_name,
+            weight=0.90,
+            estimator=hgb_v15,
+            transformer=transformer,
+            target_transform=t_mode_y,
+            transform_mode="v15_raw",
+        )
+        bundle_v15 = _anchored_bundle(
+            dataset_key="B",
+            task="regression",
+            family="ensemble",
+            round_index=round_index,
+            mlp_bundle=mlp_bundle,
+            convex_comps=[(comp_v15, 0.90)],
+            base_weight=0.10,
+            metadata={"max_iter": 150, "max_depth": 4, "target_transform": t_mode_y, "transform_mode": "v15_raw", "base_mlp_weight": 0.10},
+        )
+        rec_v15 = _make_record(
+            cid,
+            fam_name,
+            {"max_iter": 150, "max_depth": 4, "target_transform": t_mode_y, "features": 110},
+            bundle_v15,
+            predict_batch(bundle_v15, x_val),
+            feat_time + (time.perf_counter() - t1),
+        )
+        records.append(rec_v15)
+        dimless_records[cid] = rec_v15
+
+    if "b_dimless_sqrt" in dimless_records and "b_dimless_ridge_sqrt" in dimless_records:
+        d_sqrt = next(c for c in dimless_records["b_dimless_sqrt"]["model_obj"].components if c.family != "base_mlp")
+        d_ridge = next(c for c in dimless_records["b_dimless_ridge_sqrt"]["model_obj"].components if c.family != "base_mlp")
+        ens_dimless = _anchored_bundle(
+            dataset_key="B",
+            task="regression",
+            family="ensemble",
+            round_index=round_index,
+            mlp_bundle=mlp_bundle,
+            convex_comps=[(d_sqrt, 0.65), (d_ridge, 0.15)],
+            base_weight=0.20,
+            metadata={"weights": [0.65, 0.15, 0.20], "type": "v15_dimless_ens"},
+        )
+        records.append(
+            _make_record(
+                "b_dimless_ens",
+                "ensemble",
+                {"hgb": "b_dimless_sqrt", "ridge": "b_dimless_ridge_sqrt", "weights": [0.65, 0.15, 0.20]},
+                ens_dimless,
+                predict_batch(ens_dimless, x_val),
+                0.001,
+            )
+        )
 
     hgb_records: dict[str, dict[str, Any]] = {}
     for cid, max_iter, max_depth, lr, l2, loss_fn, use_log in (
@@ -1430,10 +1844,10 @@ def _race_task_c(
 
     t0 = time.perf_counter()
     transformer = TaskCFeatureTransformer(seed=seed).fit(x_train)
-    x_tr_hgb = transformer.transform_hgb(x_train)
-    x_va_hgb = transformer.transform_hgb(x_val)
-    x_tr_quad = transformer.transform_quad(x_train)
-    x_va_quad = transformer.transform_quad(x_val)
+    x_tr_hgb = transformer.transform_hgb_hi(x_train)
+    x_va_hgb = transformer.transform_hgb_hi(x_val)
+    x_tr_quad = transformer.transform_quad_hi(x_train)
+    x_va_quad = transformer.transform_quad_hi(x_val)
     feat_time = time.perf_counter() - t0
 
     comp_va_raw: dict[str, np.ndarray] = {}
@@ -1443,7 +1857,7 @@ def _race_task_c(
         for comp in bundle.components:
             if comp.family == "base_mlp" and comp.mlp_override is None:
                 out += comp.weight * mlp_va
-            elif comp.name in comp_va_raw:
+            elif comp.transformer is transformer and comp.name in comp_va_raw:
                 out += comp.weight * comp_va_raw[comp.name]
             else:
                 out += comp.weight * _predict_component(bundle, comp, x_val)
@@ -1466,7 +1880,7 @@ def _race_task_c(
             weight=0.90,
             estimator=ridge,
             transformer=transformer,
-            transform_mode="quad",
+            transform_mode="quad_hi",
             coef=ridge.coef_.copy(),
             intercept=float(ridge.intercept_),
         )
@@ -1508,7 +1922,7 @@ def _race_task_c(
             weight=1.0,
             estimator=ridge,
             transformer=transformer,
-            transform_mode="quad",
+            transform_mode="quad_hi",
             coef=ridge.coef_.copy(),
             intercept=float(ridge.intercept_),
             is_residual=True,
@@ -1564,7 +1978,7 @@ def _race_task_c(
             estimator=hgb,
             transformer=transformer,
             target_transform="log1p" if use_log else "identity",
-            transform_mode="hgb",
+            transform_mode="hgb_hi",
         )
         raw_h = hgb.predict(x_va_hgb)
         comp_va_raw[cid] = np.maximum(0.0, np.expm1(np.clip(raw_h, 0.0, 12.0)) if use_log else raw_h)
@@ -1614,7 +2028,7 @@ def _race_task_c(
                 estimator=hgb_r,
                 transformer=transformer,
                 target_transform="identity",
-                transform_mode="hgb",
+                transform_mode="hgb_hi",
                 is_residual=True,
             )
             comp_va_raw[cid] = raw_hr

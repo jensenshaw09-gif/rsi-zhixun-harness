@@ -489,6 +489,57 @@ class V12HarnessTests(unittest.TestCase):
         self.assertFalse(skip_tail)
         self.assertTrue(tail_flag)
 
+    def test_v15_should_skip_race_drift_and_periodic_refresh_reopening(self):
+        attempts = [{"round": 1}, {"round": 2}, {"round": 3}]
+        last_race = {
+            "round_index": 3,
+            "result_bundle_sha256": "b1",
+            "train_sha256": "t1",
+            "validation_sha256": "v1",
+            "train_rows": 55_000,
+            "validation_rows": 10_000,
+            "released_entity_signatures": ["FD001/1", "FD001/2"],
+            "parent_nasa": 100_000.0,
+            "parent_low_rul_p95": 30.0,
+            "parent_group_rmse_max": 90.0,
+        }
+        identity = {"is_plain_base_mlp": False, "bundle_sha256": "b1"}
+        training = {"rows": 57_000, "sha256": "t2", "released_entity_signatures": ["FD001/1", "FD001/2"]}
+        selection = {"rows": 10_200, "sha256": "v2"}
+        parent_eval = {"metrics": {"nasa_mean": 102_000.0, "low_rul_positive_error_p95": 31.0, "group_rmse_max": 92.0}}
+
+        # Within 2 rounds of last race and unlabeled drift < 0.25 -> skip.
+        skip_low, new_ent, tail_reg = submission._should_skip_race(
+            attempts, 4, last_race, identity, training, selection, parent_eval,
+            drift={"mean_abs_z_shift": 0.12},
+        )
+        self.assertTrue(skip_low)
+        self.assertFalse(new_ent)
+        self.assertFalse(tail_reg)
+
+        # Unlabeled drift >= 0.25 reopens racing even within 1 round.
+        skip_drift, _, _ = submission._should_skip_race(
+            attempts, 4, last_race, identity, training, selection, parent_eval,
+            drift={"mean_abs_z_shift": 0.25},
+        )
+        self.assertFalse(skip_drift)
+
+        # Periodic refresh (>= 2 rounds since last_race["round_index"]) reopens even with low drift.
+        skip_periodic, _, _ = submission._should_skip_race(
+            attempts, 5, last_race, identity, training, selection, parent_eval,
+            drift={"mean_abs_z_shift": 0.05},
+        )
+        self.assertFalse(skip_periodic)
+
+        # Exact same parent and data still skips regardless of rounds_since_race or drift.
+        same_training = {**training, "sha256": "t1"}
+        same_selection = {**selection, "sha256": "v1"}
+        skip_same, _, _ = submission._should_skip_race(
+            attempts, 6, last_race, identity, same_training, same_selection, parent_eval,
+            drift={"mean_abs_z_shift": 0.80},
+        )
+        self.assertTrue(skip_same)
+
 
 if __name__ == "__main__":
     unittest.main()
