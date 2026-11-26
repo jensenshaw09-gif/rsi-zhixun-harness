@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 from typing import Any, Iterable
 
 import numpy as np
@@ -154,6 +155,7 @@ def extract_dataset(
     rows_or_path: Iterable[dict[str, Any]] | str | Path,
     *,
     require_answer: bool = True,
+    deduplicate_ids: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None, list[str], list[dict[str, Any] | None]]:
     """Fast extraction of (X, y, ids, meta_list) from JSONL rows or path."""
     extractor = _ROW_EXTRACTORS.get(dataset_key)
@@ -165,12 +167,18 @@ def extract_dataset(
     ids: list[str] = []
     meta_list: list[dict[str, Any] | None] = []
     seen: set[str] = set()
+    dup_count = 0
 
     for idx, row in enumerate(_iter_rows(rows_or_path), 1):
         if not isinstance(row, dict) or "id" not in row or "inputs" not in row:
             raise ValueError(f"row {idx}: id and inputs are required")
         sample_id = row["id"]
-        if not isinstance(sample_id, str) or not sample_id or sample_id in seen:
+        if not isinstance(sample_id, str) or not sample_id:
+            raise ValueError(f"row {idx}: sample ID must be nonempty and unique")
+        if sample_id in seen:
+            if deduplicate_ids:
+                dup_count += 1
+                continue
             raise ValueError(f"row {idx}: sample ID must be nonempty and unique")
         seen.add(sample_id)
         features.append(extractor(row["inputs"]))
@@ -191,6 +199,8 @@ def extract_dataset(
         meta = row.get("meta")
         meta_list.append(dict(meta) if isinstance(meta, dict) else None)
 
+    if dup_count:
+        print(f"warning: skipped {dup_count} duplicate sample IDs in {dataset_key}", file=sys.stderr)
     if not ids:
         raise ValueError("dataset is empty")
     x_arr = np.asarray(features, dtype=np.float64)

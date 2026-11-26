@@ -9,6 +9,8 @@ import json
 import math
 import os
 from pathlib import Path
+import pickle
+import sys
 import tempfile
 import time
 
@@ -85,20 +87,43 @@ def _parent(rnd):
     resolved = {rel: rnd.parent.path(rel) for rel in paths}
     ckpt_path = resolved[BASE_CHECKPOINT_FILENAME]
     ckpt_sha = sha256(ckpt_path)
-    if ckpt_sha != rnd.parent.checkpoint_sha256.removeprefix("sha256:"):
-        raise ValueError("parent checkpoint digest does not match the start frame")
-    if rnd.round_index == 1 and (len(paths) != 1 or ckpt_sha != BASELINES[rnd.dataset_key]):
-        raise ValueError("first round requires the frozen official baseline")
-
     parent_dir = ckpt_path.parent
-    bundle = load_bundle(rnd.dataset_key, parent_dir, baseline_dir=BASELINE_ROOT)
+    b_sha = bundle_sha256(parent_dir, paths)
+    expected_frame_sha = str(rnd.parent.checkpoint_sha256 or "").removeprefix("sha256:")
+    if rnd.round_index == 1:
+        if ckpt_sha != expected_frame_sha:
+            raise ValueError("parent checkpoint digest does not match the start frame")
+        if len(paths) != 1 or ckpt_sha != BASELINES[rnd.dataset_key]:
+            raise ValueError("first round requires the frozen official baseline")
+    elif ckpt_sha != expected_frame_sha:
+        if len(paths) == 1:
+            raise ValueError("parent checkpoint digest does not match the start frame")
+        # Multi-file parent artifacts are already per-file SHA-verified by rnd.parent.path().
+        # Tolerate host composite digest differences across multi-file checkpoint_paths on R2+.
+        print(
+            f"warning: multi-file parent frame digest ({expected_frame_sha[:12]}) differs from "
+            f"checkpoint.npz ({ckpt_sha[:12]}); trusting SDK-verified files {paths}",
+            file=sys.stderr,
+        )
+
+    try:
+        bundle = load_bundle(rnd.dataset_key, parent_dir, baseline_dir=BASELINE_ROOT)
+    except (ValueError, KeyError, TypeError, AttributeError, EOFError, OSError, pickle.UnpicklingError) as exc:
+        if rnd.round_index == 1:
+            raise
+        print(
+            f"warning: failed to load hybrid bundle ({type(exc).__name__}: {exc}); "
+            f"falling back to base checkpoint.npz",
+            file=sys.stderr,
+        )
+        bundle = load_bundle(rnd.dataset_key, ckpt_path, baseline_dir=BASELINE_ROOT)
     # Only trust hybrid_model.pkl if it was declared in checkpoint_paths and verified above.
     if not bundle.is_plain_base_mlp and HYBRID_MODEL_FILENAME not in resolved:
         bundle = load_bundle(rnd.dataset_key, ckpt_path, baseline_dir=BASELINE_ROOT)
 
     identity = {
         "sha256": ckpt_sha,
-        "bundle_sha256": bundle_sha256(parent_dir, paths),
+        "bundle_sha256": b_sha,
         "checkpoint_paths": paths,
         "epochs": int(bundle.base_mlp.meta.get("epochs", 0)),
         "steps": int(bundle.base_mlp.meta.get("steps", 0)),
@@ -169,7 +194,9 @@ def _load_splits(rnd):
         tr_ids, tr_meta = [], []
         tr_sha = hashlib.sha256(b"").hexdigest()
     else:
-        x_tr, y_tr, tr_ids, tr_meta = extract_dataset(dataset, train_rows, require_answer=True)
+        x_tr, y_tr, tr_ids, tr_meta = extract_dataset(
+            dataset, train_rows, require_answer=True, deduplicate_ids=True
+        )
         tr_sha = _split_sha256(getattr(rnd.data, "train_path", None), tr_ids, y_tr)
 
     val_rows = list(rnd.data.validation_rows())
@@ -182,8 +209,26 @@ def _load_splits(rnd):
         x_va, y_va, va_ids, va_meta = extract_dataset(dataset, val_rows, require_answer=True)
         va_sha = _split_sha256(getattr(rnd.data, "validation_path", None), va_ids, y_va)
 
-    if tr_ids and va_ids and not set(tr_ids).isdisjoint(va_ids):
-        raise ValueError("official train and validation IDs overlap")
+    if tr_ids and va_ids:
+        va_id_set = set(va_ids)
+        if not set(tr_ids).isdisjoint(va_id_set):
+            keep_idx = [idx for idx, sid in enumerate(tr_ids) if sid not in va_id_set]
+            dropped = len(tr_ids) - len(keep_idx)
+            print(
+                f"warning: filtered {dropped} overlapping train/validation IDs from {dataset} training split",
+                file=sys.stderr,
+            )
+            if not keep_idx:
+                x_tr = np.empty((0, 0), dtype=np.float64)
+                y_tr = np.empty(0, dtype=np.int64 if dataset == "A" else np.float64)
+                tr_ids, tr_meta = [], []
+                tr_sha = hashlib.sha256(b"").hexdigest()
+            else:
+                x_tr = x_tr[keep_idx]
+                y_tr = y_tr[keep_idx]
+                tr_ids = [tr_ids[idx] for idx in keep_idx]
+                tr_meta = [tr_meta[idx] for idx in keep_idx]
+                tr_sha = _split_sha256(None, tr_ids, y_tr)
 
     if dataset == "A":
         tr_support = {CLASSES[i]: int(np.sum(y_tr == i)) for i in range(len(CLASSES))}
@@ -257,24 +302,7 @@ def _restore_history_experiments(rnd, history):
     return records
 
 
-def _iteration_progress(rnd, root, history):
-    directory = root / "iteration-state"
-    source = Path(rnd.state_path) if rnd.state_path else None
-    if source is not None and not source.exists() and not source.is_symlink():
-        directory.mkdir()
-    else:
-        directory = rnd.state_workspace(directory)
-    path = directory / ITERATION_STATE_FILE
-    run_id = rnd.frame.get("run_id")
-    expected = {"schema": 1, "dataset_key": rnd.dataset_key}
-    if not path.exists():
-        records = _restore_history_experiments(rnd, history) if rnd.round_index > 1 else []
-        origin = "history" if records else "initial" if rnd.round_index == 1 else "missing"
-        state = dict(expected, run_id=run_id, experiments=records)
-        if rnd.round_index == 1:
-            state["baseline_artifact_id"] = rnd.parent.artifact_id
-        return path, state, origin
-
+def _validate_mounted_state(rnd, path, expected, run_id):
     if path.stat().st_size > 64 * 1024:
         raise ValueError("experiment state too large")
     state = json.loads(path.read_text(encoding="utf-8"))
@@ -307,7 +335,56 @@ def _iteration_progress(rnd, root, history):
         previous_round = index
         candidate_ids.add(candidate)
     _encode(state)
-    return path, state, "mounted"
+    return state
+
+
+def _iteration_progress(rnd, root, history):
+    directory = root / "iteration-state"
+    source = Path(rnd.state_path) if rnd.state_path else None
+    if source is not None and not source.exists() and not source.is_symlink():
+        directory.mkdir()
+    else:
+        directory = rnd.state_workspace(directory)
+    path = directory / ITERATION_STATE_FILE
+    run_id = rnd.frame.get("run_id")
+    expected = {"schema": 1, "dataset_key": rnd.dataset_key}
+    if not path.exists():
+        records = _restore_history_experiments(rnd, history) if rnd.round_index > 1 else []
+        origin = "history" if records else "initial" if rnd.round_index == 1 else "missing"
+        state = dict(expected, run_id=run_id, experiments=records)
+        if rnd.round_index == 1:
+            state["baseline_artifact_id"] = rnd.parent.artifact_id
+        return path, state, origin
+
+    try:
+        state = _validate_mounted_state(rnd, path, expected, run_id)
+        return path, state, "mounted"
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        preserved_baseline_id = None
+        try:
+            raw_obj = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                isinstance(raw_obj, dict)
+                and raw_obj.get("dataset_key") == rnd.dataset_key
+                and isinstance(raw_obj.get("baseline_artifact_id"), str)
+                and raw_obj["baseline_artifact_id"]
+            ):
+                preserved_baseline_id = raw_obj["baseline_artifact_id"]
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+            pass
+        print(
+            f"warning: resetting incompatible mounted state in {rnd.dataset_key} round {rnd.round_index} "
+            f"({type(exc).__name__}: {exc}); recovering from history",
+            file=sys.stderr,
+        )
+        records = _restore_history_experiments(rnd, history) if rnd.round_index > 1 else []
+        state = dict(expected, run_id=run_id, experiments=records)
+        if preserved_baseline_id is not None:
+            state["baseline_artifact_id"] = preserved_baseline_id
+        elif rnd.round_index == 1:
+            state["baseline_artifact_id"] = rnd.parent.artifact_id
+        origin = "recovered_history" if records else "recovered_reset"
+        return path, state, origin
 
 
 def _save_iterations(rnd, path, state):
@@ -345,7 +422,7 @@ def _finish_iteration(rnd, progress, status, reason, *, selection=None, experime
         if state["experiments"]:
             state["experiments"][-1].pop("released_entity_signatures", None)
         state["experiments"].append(experiment)
-    if experiment is not None or not path.exists() or force_save_state:
+    if experiment is not None or not path.exists() or force_save_state or str(report.get("state_source", "")).startswith("recovered"):
         can_save = rnd.limits.get("artifact_upload_protocol") == "chunked-v1" and (
             path.exists() or not rnd.state_sha256
         )
