@@ -64,9 +64,9 @@ MINIMUM_ATTEMPTS = 3
 MAXIMUM_ATTEMPTS = 10
 ITERATION_STATE_FILE = "contest-iterations.json"
 ITERATION_UPLOAD_RESERVE = 10
-RACE_CPU_BUDGET_MIN = 2.0
-RACE_CPU_BUDGET_MAX = 4.5
-BLEND_REFINEMENT_ALPHAS = (0.9, 0.85, 0.8, 0.65, 0.4)
+RACE_CPU_BUDGET_MIN = 1.5
+RACE_CPU_BUDGET_MAX = 3.5
+BLEND_REFINEMENT_ALPHAS = (0.9, 0.85, 0.8, 0.65, 0.55, 0.35, 0.25, 0.15, 0.08)
 
 
 def _encode(value):
@@ -320,13 +320,14 @@ def _finish(rnd, selection, reason, *, hypothesis="基于本地赛马与非劣�
 
 
 def _finish_iteration(rnd, progress, status, reason, *, selection=None, experiment=None,
-                      hypothesis=None, change="保留当前检查点。", extra_config=None):
+                      hypothesis=None, change="保留当前检查点。", extra_config=None,
+                      force_save_state=False):
     path, state, report = progress
     if experiment is not None:
         if state["experiments"]:
             state["experiments"][-1].pop("released_entity_signatures", None)
         state["experiments"].append(experiment)
-    if experiment is not None or not path.exists():
+    if experiment is not None or not path.exists() or force_save_state:
         can_save = rnd.limits.get("artifact_upload_protocol") == "chunked-v1" and (
             path.exists() or not rnd.state_sha256
         )
@@ -450,7 +451,7 @@ def _evaluate_and_refine_candidates(
     ]
     improving_raw.sort(key=lambda c: candidate_rank_key(dataset, c))
 
-    for base_cand in improving_raw[:2]:
+    for base_cand in improving_raw[:3]:
         for alpha in BLEND_REFINEMENT_ALPHAS:
             cid = f"{base_cand['candidate_id']}_p{int(round(alpha * 100))}"
             if cid in seen_ids:
@@ -617,36 +618,86 @@ def train(rnd):
 
         remaining_now = _remaining_wall(rnd, timestamp)
         race_budget = min(RACE_CPU_BUDGET_MAX, max(RACE_CPU_BUDGET_MIN, remaining_now * 0.15))
+
+        last_race = state.get("last_race") or {}
+        same_parent_and_data = (
+            len(attempts) >= MINIMUM_ATTEMPTS
+            and last_race.get("result_bundle_sha256") == identity["bundle_sha256"]
+            and last_race.get("train_sha256") == training["sha256"]
+            and last_race.get("validation_sha256") == selection["sha256"]
+        )
+        small_large_dataset_delta = (
+            len(attempts) >= MINIMUM_ATTEMPTS
+            and not identity["is_plain_base_mlp"]
+            and training["rows"] >= 50_000
+            and rnd.round_index < MAXIMUM_ATTEMPTS
+            and last_race.get("train_rows", 0) > 0
+            and last_race.get("validation_rows", 0) > 0
+            and training["rows"] < last_race["train_rows"] * 1.15
+            and selection["rows"] < last_race["validation_rows"] * 1.15
+        )
+        skip_race = same_parent_and_data or small_large_dataset_delta
+
         t_race_start = time.monotonic()
-        raw_candidates = race_candidates(
-            rnd.dataset_key,
-            rnd.round_index,
-            parent_bundle,
-            x_tr,
-            y_tr,
-            tr_meta,
-            x_va,
-            y_va,
-            va_meta,
-            cpu_budget_s=race_budget,
-            seed=SEED,
-        )
-        evaluated = _evaluate_and_refine_candidates(
-            rnd.dataset_key,
-            parent_bundle,
-            parent_preds,
-            parent_eval,
-            baseline_eval,
-            raw_candidates,
-            y_va,
-            selection["entity_count"],
-        )
+        if skip_race:
+            evaluated = []
+        else:
+            raw_candidates = race_candidates(
+                rnd.dataset_key,
+                rnd.round_index,
+                parent_bundle,
+                x_tr,
+                y_tr,
+                tr_meta,
+                x_va,
+                y_va,
+                va_meta,
+                cpu_budget_s=race_budget,
+                seed=SEED,
+            )
+            evaluated = _evaluate_and_refine_candidates(
+                rnd.dataset_key,
+                parent_bundle,
+                parent_preds,
+                parent_eval,
+                baseline_eval,
+                raw_candidates,
+                y_va,
+                selection["entity_count"],
+            )
         race_wall_s = round(time.monotonic() - t_race_start, 3)
 
         eligible = [c for c in evaluated if c["gate"]["decision"] == "adopt_candidate"]
+        quota_probe = False
+        if not eligible and len(attempts) < MINIMUM_ATTEMPTS and evaluated:
+            tried_race_ids = {item.get("race_candidate_id") for item in attempts if item.get("race_candidate_id")}
+            fresh = [c for c in evaluated if c["candidate_id"] not in tried_race_ids] or evaluated
+            promising = [
+                c for c in fresh
+                if net_primary_gain(rnd.dataset_key, parent_eval["metrics"][metric], c["eval"]["metrics"][metric])
+                and meets_baseline_floor(rnd.dataset_key, c["eval"]["metrics"], baseline_eval["metrics"])
+            ]
+            if not promising:
+                promising = [
+                    c for c in fresh
+                    if net_primary_gain(rnd.dataset_key, baseline_eval["metrics"][metric], c["eval"]["metrics"][metric])
+                ]
+            if promising:
+                eligible = [promising[0]]
+                quota_probe = True
+
         best_eligible = eligible[0] if eligible else None
         allowed_ids = [c["candidate_id"] for c in eligible[:5]]
         fallback_id = best_eligible["candidate_id"] if best_eligible is not None else "keep"
+
+        if not skip_race:
+            state["last_race"] = {
+                "result_bundle_sha256": identity["bundle_sha256"],
+                "train_sha256": training["sha256"],
+                "train_rows": training["rows"],
+                "validation_sha256": selection["sha256"],
+                "validation_rows": selection["rows"],
+            }
 
         evidence_refs = ["current_release"]
         previous = compact_experiment(attempts[-1] if attempts else None)
@@ -702,6 +753,7 @@ def train(rnd):
                 status,
                 reason,
                 hypothesis=choice["hypothesis"],
+                force_save_state=not skip_race,
                 extra_config={
                     "v12_race": {
                         "candidates_raced": len(evaluated),
@@ -838,16 +890,22 @@ def train(rnd):
         host_floor_ok = meets_baseline_floor(
             rnd.dataset_key, {metric: host_primary}, baseline_eval["metrics"]
         )
-        adopt = host_gain and host_floor_ok
+        local_gate_ok = chosen_cand["gate"]["decision"] == "adopt_candidate"
+        adopt = host_gain and host_floor_ok and local_gate_ok
         record["gate_passed"] = adopt
         if not adopt:
-            record["gate_reason"] = "host_no_net_gain" if not host_gain else "host_below_baseline_floor"
-            reason = "已提交本地最优候选测量，但宿主指标未确认净提升，保留父检查点。"
+            if not local_gate_ok:
+                record["gate_reason"] = chosen_cand["gate"]["primary_reason"]
+            else:
+                record["gate_reason"] = "host_no_net_gain" if not host_gain else "host_below_baseline_floor"
+            reason = "已提交本地最优候选测量，未同时满足保护门与宿主净提升，保留父检查点。"
             selected = rnd.parent.artifact_id
         else:
             reason = "本地多候选赛马与非劣保护门通过，宿主回执确认主指标净提升，采用新候选。"
             selected = artifact_id
         record["selected_artifact_id"] = selected
+        if adopt and not skip_race:
+            state["last_race"]["result_bundle_sha256"] = cand_bundle_sha
 
         return _finish_iteration(
             rnd,

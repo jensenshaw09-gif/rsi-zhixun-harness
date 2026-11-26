@@ -220,23 +220,31 @@ class V12HarnessTests(unittest.TestCase):
                 self.assertEqual(pred_hyb1, pred_hyb2)
                 self.assertGreaterEqual(pred_hyb1["outputs"]["value"], 0.0)
 
-                # Round 2 with the exact same uploaded hybrid parent & same data:
-                # no candidate should beat itself, so submit_candidate must NOT be called, and 1 RPC call is still made.
-                rnd2 = _make_round(
+                # Round 4 (after quota >= 3) with identical uploaded hybrid parent & same data:
+                # skip redundant race & upload cleanly, making 1 RPC call.
+                quota_state = dict(
+                    rnd1.saved_states[0],
+                    experiments=[
+                        dict(rnd1.saved_states[0]["experiments"][0], round=1, candidate_id="host-cand-1"),
+                        dict(rnd1.saved_states[0]["experiments"][0], round=2, candidate_id="host-cand-2"),
+                        dict(rnd1.saved_states[0]["experiments"][0], round=3, candidate_id="host-cand-3"),
+                    ],
+                )
+                rnd4 = _make_round(
                     "B",
                     uploaded_copy,
                     tr_rows,
                     va_rows,
-                    round_index=2,
+                    round_index=4,
                     checkpoint_paths=ckpt_paths,
-                    mounted_state=rnd1.saved_states[0],
-                    candidate_id="host-cand-2",
+                    mounted_state=quota_state,
+                    candidate_id="host-cand-4",
                 )
-                submission.train(rnd2)
-                self.assertEqual(rnd2.model.call_count, 1)
-                rnd2.submit_candidate.assert_not_called()
-                self.assertEqual(rnd2.finish.call_args.kwargs["selected_artifact_id"], rnd2.parent.artifact_id)
-                self.assertEqual(rnd2.finish.call_args.kwargs["configuration"]["iteration"]["status"], "no_improving_candidate")
+                submission.train(rnd4)
+                self.assertEqual(rnd4.model.call_count, 1)
+                rnd4.submit_candidate.assert_not_called()
+                self.assertEqual(rnd4.finish.call_args.kwargs["selected_artifact_id"], rnd4.parent.artifact_id)
+                self.assertEqual(rnd4.finish.call_args.kwargs["configuration"]["iteration"]["status"], "no_improving_candidate")
 
                 # Offline SwanLab export helper test
                 export_dir = tmp_path / "swan_export"

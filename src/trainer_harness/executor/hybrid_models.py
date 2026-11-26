@@ -869,15 +869,16 @@ def _race_task_b(
         ridge_records[cid] = rec
 
     hgb_records: dict[str, dict[str, Any]] = {}
-    for cid, max_iter, max_depth, lr, l2, use_log in (
-        ("b_hgb_log1p_d4", 120, 4, 0.06, 5.0, True),
-        ("b_hgb_mse_d4", 120, 4, 0.06, 5.0, False),
-        ("b_hgb_log1p_d5", 120, 5, 0.05, 2.0, True),
+    for cid, max_iter, max_depth, lr, l2, loss_fn, use_log in (
+        ("b_hgb_log1p_d4", 95, 4, 0.07, 5.0, "squared_error", True),
+        ("b_hgb_mse_d4", 95, 4, 0.07, 5.0, "squared_error", False),
+        ("b_hgb_mae_d4", 85, 4, 0.07, 0.0, "absolute_error", False),
     ):
         if time.perf_counter() - t_start > cpu_budget_s:
             break
         t1 = time.perf_counter()
         hgb = HistGradientBoostingRegressor(
+            loss=loss_fn,
             max_iter=max_iter,
             max_depth=max_depth,
             learning_rate=lr,
@@ -887,9 +888,10 @@ def _race_task_b(
         )
         y_fit = np.log1p(y_train) if use_log else y_train
         hgb.fit(x_tr_raw, y_fit)
+        family_name = "hgb_log1p" if use_log else ("hgb_mae" if loss_fn == "absolute_error" else "hgb")
         comp = HybridComponent(
             name=cid,
-            family="hgb_log1p" if use_log else "hgb",
+            family=family_name,
             weight=1.0,
             estimator=hgb,
             transformer=transformer,
@@ -904,14 +906,14 @@ def _race_task_b(
             base_mlp=parent_bundle.base_mlp,
             base_mlp_bytes=parent_bundle.base_mlp_bytes,
             components=[comp],
-            metadata={"max_iter": max_iter, "max_depth": max_depth, "log1p": use_log},
+            metadata={"max_iter": max_iter, "max_depth": max_depth, "loss": loss_fn, "log1p": use_log},
         )
         raw_pred = hgb.predict(x_va_raw)
         preds = np.maximum(0.0, np.expm1(np.clip(raw_pred, 0.0, 12.0)) if use_log else raw_pred)
         rec = _make_record(
             cid,
             comp.family,
-            {"max_iter": max_iter, "max_depth": max_depth, "log1p": use_log},
+            {"max_iter": max_iter, "max_depth": max_depth, "loss": loss_fn, "log1p": use_log},
             bundle,
             preds,
             feat_time + (time.perf_counter() - t1),
@@ -987,6 +989,37 @@ def _race_task_b(
                     0.001,
                 )
             )
+        if "b_hgb_mse_d4" in hgb_records and "b_hgb_mae_d4" in hgb_records:
+            h_mae = hgb_records["b_hgb_mae_d4"]
+            comps = [
+                copy.copy(best_log["model_obj"].components[0]),
+                copy.copy(h_mae["model_obj"].components[0]),
+                copy.copy(best_ridge["model_obj"].components[0]),
+                HybridComponent(name="base_mlp", family="base_mlp", weight=0.15),
+            ]
+            comps[0].weight = 0.35
+            comps[1].weight = 0.35
+            comps[2].weight = 0.15
+            ens_bundle = HybridBundle(
+                dataset_key="B",
+                task="regression",
+                family="ensemble",
+                round_index=round_index,
+                base_mlp=anchor_bundle.base_mlp,
+                base_mlp_bytes=anchor_bundle.base_mlp_bytes,
+                components=_normalize_components(comps),
+                metadata={"weights": [0.35, 0.35, 0.15, 0.15]},
+            )
+            preds = np.maximum(
+                0.0,
+                0.35 * best_log["val_preds"]
+                + 0.35 * h_mae["val_preds"]
+                + 0.15 * best_ridge["val_preds"]
+                + 0.15 * anchor_preds,
+            )
+            records.append(
+                _make_record("b_ens_mae_log_mix", "ensemble", {"type": "log+mae+ridge+mlp"}, ens_bundle, preds, 0.001)
+            )
         if "b_hgb_mse_d4" in hgb_records:
             h_mse = hgb_records["b_hgb_mse_d4"]
             comps = [
@@ -1021,7 +1054,7 @@ def _race_task_b(
 
     if records:
         best_single = min(records, key=lambda r: _rmse(r["val_preds"], y_val))
-        for alpha in (0.7, 0.5):
+        for alpha in (0.7, 0.5, 0.3):
             cid = f"b_blend_parent_{int(alpha * 100)}"
             blended = blend_bundles(best_single["model_obj"], parent_bundle, alpha, candidate_id=cid)
             preds = np.maximum(0.0, alpha * best_single["val_preds"] + (1.0 - alpha) * parent_preds)
@@ -1102,28 +1135,27 @@ def _race_task_c(
         records.append(rec)
         ridge_records[cid] = rec
 
-    n_iter = 100 if len(x_train) > 50000 else 120
+    n_iter = 65 if len(x_train) > 50000 else 100
     min_leaf = min(50, max(5, len(x_train) // 10))
     hgb_records: dict[str, dict[str, Any]] = {}
-    for cid, use_log, weights in (
-        ("c_hgb_mse", False, None),
-        ("c_hgb_log1p", True, None),
-        ("c_hgb_low_w", False, w_low),
+    for cid, use_log in (
+        ("c_hgb_mse", False),
+        ("c_hgb_log1p", True),
     ):
-        est_fit_s = 1.4 if len(x_train) > 50000 else 0.4
+        est_fit_s = 1.0 if len(x_train) > 50000 else 0.3
         if hgb_records and (time.perf_counter() - t_start + est_fit_s) > cpu_budget_s:
             break
         t1 = time.perf_counter()
         hgb = HistGradientBoostingRegressor(
             max_iter=n_iter,
             max_depth=5,
-            learning_rate=0.07,
+            learning_rate=0.09,
             min_samples_leaf=min_leaf,
-            l2_regularization=2.0,
+            l2_regularization=3.0,
             random_state=seed,
         )
         y_fit = np.log1p(y_train) if use_log else y_train
-        hgb.fit(x_tr_hgb, y_fit, sample_weight=weights)
+        hgb.fit(x_tr_hgb, y_fit)
         comp = HybridComponent(
             name=cid,
             family="hgb_log1p" if use_log else "hgb",
@@ -1141,14 +1173,14 @@ def _race_task_c(
             base_mlp=parent_bundle.base_mlp,
             base_mlp_bytes=parent_bundle.base_mlp_bytes,
             components=[comp],
-            metadata={"max_iter": n_iter, "log1p": use_log, "low_weighted": weights is not None},
+            metadata={"max_iter": n_iter, "log1p": use_log, "low_weighted": False},
         )
         raw_pred = hgb.predict(x_va_hgb)
         preds = np.maximum(0.0, np.expm1(np.clip(raw_pred, 0.0, 10.0)) if use_log else raw_pred)
         rec = _make_record(
             cid,
             comp.family,
-            {"max_iter": n_iter, "log1p": use_log, "low_weighted": weights is not None},
+            {"max_iter": n_iter, "log1p": use_log, "low_weighted": False},
             bundle,
             preds,
             feat_time + (time.perf_counter() - t1),
@@ -1193,34 +1225,37 @@ def _race_task_c(
     r_low = ridge_records.get("c_ridge_quad_low") or r_std
     h_mse = hgb_records.get("c_hgb_mse")
     h_log = hgb_records.get("c_hgb_log1p")
-    h_low = hgb_records.get("c_hgb_low_w")
 
     if h_mse and h_log and r_std:
         _build_c_ens("c_ens_balanced", [(h_mse, 0.35), (h_log, 0.25), (r_std, 0.25)], 0.15)
         _build_c_ens("c_ens_tail_safe", [(h_mse, 0.25), (h_log, 0.35), (r_low, 0.25)], 0.15)
-    if h_mse and h_log and h_low and r_low:
-        _build_c_ens("c_ens_low_tail", [(h_mse, 0.25), (h_log, 0.25), (h_low, 0.15), (r_low, 0.20)], 0.15)
+        _build_c_ens("c_ens_mse_log_mlp", [(h_mse, 0.40), (h_log, 0.35), (r_std, 0.15)], 0.10)
     if h_mse and r_std:
         _build_c_ens("c_ens_hgb_ridge_mlp", [(h_mse, 0.50), (r_std, 0.30)], 0.20)
     if h_log and r_std:
         _build_c_ens("c_ens_log_ridge_mlp", [(h_log, 0.50), (r_std, 0.30)], 0.20)
 
     if records:
-        best = min(records, key=lambda r: _rmse(r["val_preds"], y_val))
-        for alpha in (0.7, 0.5):
-            cid = f"c_blend_parent_{int(alpha * 100)}"
-            blended = blend_bundles(best["model_obj"], parent_bundle, alpha, candidate_id=cid)
-            preds = np.maximum(0.0, alpha * best["val_preds"] + (1.0 - alpha) * parent_preds)
-            records.append(
-                _make_record(
-                    cid,
-                    "ensemble",
-                    {"base": best["candidate_id"], "alpha": alpha, "anchor": "parent"},
-                    blended,
-                    preds,
-                    0.001,
+        anchors: list[dict[str, Any]] = [min(records, key=lambda r: _rmse(r["val_preds"], y_val))]
+        ens_bal = next((r for r in records if r["candidate_id"] == "c_ens_balanced"), None)
+        if ens_bal is not None and ens_bal["candidate_id"] != anchors[0]["candidate_id"]:
+            anchors.append(ens_bal)
+        for anchor in anchors:
+            prefix = "c_blend_parent" if anchor is anchors[0] else "c_bal_parent"
+            for alpha in (0.7, 0.5, 0.3, 0.15):
+                cid = f"{prefix}_{int(alpha * 100)}"
+                blended = blend_bundles(anchor["model_obj"], parent_bundle, alpha, candidate_id=cid)
+                preds = np.maximum(0.0, alpha * anchor["val_preds"] + (1.0 - alpha) * parent_preds)
+                records.append(
+                    _make_record(
+                        cid,
+                        "ensemble",
+                        {"base": anchor["candidate_id"], "alpha": alpha, "anchor": "parent"},
+                        blended,
+                        preds,
+                        0.001,
+                    )
                 )
-            )
     return records
 
 
