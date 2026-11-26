@@ -540,6 +540,99 @@ class V12HarnessTests(unittest.TestCase):
         )
         self.assertTrue(skip_same)
 
+    def test_round2_resilience_multifile_digest_corrupt_pickle_and_split_overlap(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work = tmp_path / "workspace"
+            work.mkdir()
+            prev1 = tmp_path / "prev1"
+            prev1.mkdir()
+            _write_dummy_mlp(prev1 / BASE_CHECKPOINT_FILENAME, "B")
+            base_sha = sha256(prev1 / BASE_CHECKPOINT_FILENAME)
+            tr1 = _make_dummy_b_rows(120, seed=31)
+            va1 = _make_dummy_b_rows(70, seed=32)
+            tr2 = _make_dummy_b_rows(120, seed=33)
+            va2 = _make_dummy_b_rows(70, seed=34)
+            uploaded = tmp_path / "uploaded_r1"
+            uploaded.mkdir()
+
+            with (
+                patch.object(submission, "WORKSPACE", work),
+                patch.dict(submission.BASELINES, {"B": base_sha}),
+            ):
+                # Round 1 wrong digest still rejected strictly.
+                rnd1_bad = _make_round("B", prev1, tr1, va1, round_index=1)
+                rnd1_bad.parent.checkpoint_sha256 = "sha256:" + "0" * 64
+                with self.assertRaisesRegex(ValueError, "does not match the start frame"):
+                    submission.train(rnd1_bad)
+
+                rnd1 = _make_round("B", prev1, tr1, va1, round_index=1, host_metric_value=5.0)
+                orig_submit = rnd1.submit_candidate.side_effect
+
+                def capture_submit(directory, **kwargs):
+                    for rel in kwargs["checkpoint_paths"]:
+                        (uploaded / rel).write_bytes((Path(directory) / rel).read_bytes())
+                    return orig_submit(directory, **kwargs)
+
+                rnd1.submit_candidate.side_effect = capture_submit
+                submission.train(rnd1)
+                ck_paths = rnd1.submit_candidate.call_args.kwargs["checkpoint_paths"]
+                self.assertIn(HYBRID_MODEL_FILENAME, ck_paths)
+
+                # Round 2 with composite/non-matching frame parent_checkpoint_sha256 + duplicate train ID + val overlap
+                tr2_dirty = [dict(tr2[0]), dict(va2[0]), *tr2]
+                rnd2 = _make_round(
+                    "B",
+                    uploaded,
+                    tr2_dirty,
+                    va2,
+                    round_index=2,
+                    checkpoint_paths=ck_paths,
+                    mounted_state=rnd1.saved_states[0],
+                    candidate_id="host-cand-2",
+                    host_metric_value=4.5,
+                )
+                rnd2.parent.checkpoint_sha256 = "sha256:" + "f" * 64
+                submission.train(rnd2)
+                it2 = rnd2.finish.call_args.kwargs["configuration"]["iteration"]
+                self.assertEqual(it2["training_rows"], len(tr2))
+                self.assertEqual(it2["status"], "measured")
+
+                # Round 2 with corrupt hybrid_model.pkl falls back to base checkpoint.npz cleanly.
+                corrupt_dir = tmp_path / "corrupt_r1"
+                corrupt_dir.mkdir()
+                (corrupt_dir / BASE_CHECKPOINT_FILENAME).write_bytes((uploaded / BASE_CHECKPOINT_FILENAME).read_bytes())
+                (corrupt_dir / HYBRID_MODEL_FILENAME).write_bytes(b"not-a-valid-pickle")
+                rnd2_corrupt = _make_round(
+                    "B",
+                    corrupt_dir,
+                    tr2,
+                    va2,
+                    round_index=2,
+                    checkpoint_paths=ck_paths,
+                    mounted_state=rnd1.saved_states[0],
+                    candidate_id="host-cand-2b",
+                    host_metric_value=4.4,
+                )
+                submission.train(rnd2_corrupt)
+                rnd2_corrupt.finish.assert_called_once()
+
+                # Complete train/val ID overlap filters all train rows -> clean empty_training skip.
+                rnd2_all_overlap = _make_round(
+                    "B",
+                    uploaded,
+                    list(va2),
+                    va2,
+                    round_index=2,
+                    checkpoint_paths=ck_paths,
+                    mounted_state=rnd1.saved_states[0],
+                )
+                submission.train(rnd2_all_overlap)
+                self.assertEqual(
+                    rnd2_all_overlap.finish.call_args.kwargs["configuration"]["iteration"]["status"],
+                    "empty_training",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,17 +65,48 @@ class ContinuationIterationTest(unittest.TestCase):
             base_sha = sha256(prev / BASE_CHECKPOINT_FILENAME)
             tr_rows = _make_dummy_b_rows(60, seed=1)
             va_rows = _make_dummy_b_rows(64, seed=2)
-            bad_state = {"schema": 1, "dataset_key": "B", "run_id": "different-run", "experiments": []}
+            stale_exp = {"round": 1, "candidate_id": "stale-cand", "host_primary_metric": 999.0}
+            bad_state = {
+                "schema": 1,
+                "dataset_key": "B",
+                "run_id": "different-run",
+                "baseline_artifact_id": "base-b-id",
+                "experiments": [stale_exp],
+            }
+            wrong_task_state = {
+                "schema": 1,
+                "dataset_key": "A",
+                "run_id": "run-B",
+                "baseline_artifact_id": "base-a-id",
+                "experiments": [stale_exp],
+            }
 
             with (
                 patch.object(submission, "WORKSPACE", work),
                 patch.dict(submission.BASELINES, {"B": base_sha}),
             ):
                 rnd = _make_round("B", prev, tr_rows, va_rows, round_index=2, mounted_state=bad_state)
-                with self.assertRaisesRegex(ValueError, "different run or task"):
-                    submission.train(rnd)
-                rnd.model.assert_not_called()
-                rnd.finish.assert_not_called()
+                submission.train(rnd)
+                rnd.model.assert_called_once()
+                rnd.finish.assert_called_once()
+                it = rnd.finish.call_args.kwargs["configuration"]["iteration"]
+                self.assertEqual(it["state_source"], "recovered_reset")
+                self.assertTrue(rnd.saved_states)
+                saved = rnd.saved_states[-1]
+                self.assertEqual(saved["run_id"], "run-B")
+                self.assertEqual(saved["baseline_artifact_id"], "base-b-id")
+                self.assertNotIn("stale-cand", [e.get("candidate_id") for e in saved["experiments"]])
+
+                rnd_task = _make_round("B", prev, tr_rows, va_rows, round_index=2, mounted_state=wrong_task_state)
+                submission.train(rnd_task)
+                rnd_task.finish.assert_called_once()
+                self.assertEqual(
+                    rnd_task.finish.call_args.kwargs["configuration"]["iteration"]["state_source"],
+                    "recovered_reset",
+                )
+                saved_task = rnd_task.saved_states[-1]
+                self.assertEqual(saved_task["dataset_key"], "B")
+                self.assertNotIn("baseline_artifact_id", saved_task)
 
     def test_unknown_state_workspace_outcome_propagates_without_retry_or_finish(self):
         with TemporaryDirectory() as tmp:
