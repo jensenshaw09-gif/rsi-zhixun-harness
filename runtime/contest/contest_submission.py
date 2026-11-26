@@ -425,6 +425,30 @@ def _resolve_baseline_floor_bundle(rnd, root, parent_bundle, identity, state):
     )
 
 
+def _small_delta_eligible(
+    attempts: list[dict[str, Any]],
+    round_index: int,
+    last_race: dict[str, Any],
+    identity: dict[str, Any],
+    training: dict[str, Any],
+    selection: dict[str, Any],
+    new_entities_seen: bool,
+    tail_regressed: bool,
+) -> bool:
+    return (
+        len(attempts) >= MINIMUM_ATTEMPTS
+        and not identity["is_plain_base_mlp"]
+        and training["rows"] >= 50_000
+        and round_index < MAXIMUM_ATTEMPTS
+        and last_race.get("train_rows", 0) > 0
+        and last_race.get("validation_rows", 0) > 0
+        and training["rows"] < last_race["train_rows"] * 1.15
+        and selection["rows"] < last_race["validation_rows"] * 1.15
+        and not new_entities_seen
+        and not tail_regressed
+    )
+
+
 def _should_skip_race(
     attempts: list[dict[str, Any]],
     round_index: int,
@@ -433,8 +457,9 @@ def _should_skip_race(
     training: dict[str, Any],
     selection: dict[str, Any],
     parent_eval: dict[str, Any],
+    drift: dict[str, Any] | None = None,
 ) -> tuple[bool, bool, bool]:
-    """Decide whether local candidate racing can skip, reopening on new entities or tail regression."""
+    """Decide whether local candidate racing can skip, reopening on entities, tail regression, drift, or periodic refresh."""
     same_parent_and_data = (
         len(attempts) >= MINIMUM_ATTEMPTS
         and last_race.get("result_bundle_sha256") == identity["bundle_sha256"]
@@ -462,17 +487,30 @@ def _should_skip_race(
             and float(pm_now["group_rmse_max"]) > float(last_race["parent_group_rmse_max"]) * 1.05
         )
     )
+    last_race_round = last_race.get("round_index")
+    if last_race_round is None:
+        last_race_round = max(
+            (int(a.get("round", 0)) for a in attempts if isinstance(a, dict)),
+            default=0,
+        )
+    rounds_since_race = int(round_index) - int(last_race_round)
+    drift_dict = drift or {}
+    unlabeled_mean_drift = float(
+        drift_dict.get("mean_abs_z_shift", drift_dict.get("mean_abs_z", 0.0))
+    )
     small_large_dataset_delta = (
-        len(attempts) >= MINIMUM_ATTEMPTS
-        and not identity["is_plain_base_mlp"]
-        and training["rows"] >= 50_000
-        and round_index < MAXIMUM_ATTEMPTS
-        and last_race.get("train_rows", 0) > 0
-        and last_race.get("validation_rows", 0) > 0
-        and training["rows"] < last_race["train_rows"] * 1.15
-        and selection["rows"] < last_race["validation_rows"] * 1.15
-        and not new_entities_seen
-        and not tail_regressed
+        _small_delta_eligible(
+            attempts,
+            round_index,
+            last_race,
+            identity,
+            training,
+            selection,
+            new_entities_seen,
+            tail_regressed,
+        )
+        and rounds_since_race < 2
+        and unlabeled_mean_drift < 0.25
     )
     return (same_parent_and_data or small_large_dataset_delta), new_entities_seen, tail_regressed
 
@@ -717,6 +755,7 @@ def train(rnd):
         remaining_now = _remaining_wall(rnd, timestamp)
         race_budget = min(RACE_CPU_BUDGET_MAX, max(RACE_CPU_BUDGET_MIN, remaining_now * 0.15))
 
+        drift = feature_drift_summary(x_tr, x_va)
         last_race = state.get("last_race") or {}
         skip_race, new_entities_seen, tail_regressed = _should_skip_race(
             attempts,
@@ -726,7 +765,19 @@ def train(rnd):
             training,
             selection,
             parent_eval,
+            drift=drift,
         )
+        is_refresh_round = (not skip_race) and _small_delta_eligible(
+            attempts,
+            rnd.round_index,
+            last_race,
+            identity,
+            training,
+            selection,
+            new_entities_seen,
+            tail_regressed,
+        )
+        effective_race_budget = min(race_budget, 2.5) if is_refresh_round else race_budget
 
         t_race_start = time.monotonic()
         if skip_race:
@@ -742,7 +793,7 @@ def train(rnd):
                 x_va,
                 y_va,
                 va_meta,
-                cpu_budget_s=race_budget,
+                cpu_budget_s=effective_race_budget,
                 seed=SEED,
             )
             evaluated = _evaluate_and_refine_candidates(
@@ -784,6 +835,7 @@ def train(rnd):
 
         if not skip_race:
             state["last_race"] = {
+                "round_index": rnd.round_index,
                 "result_bundle_sha256": identity["bundle_sha256"],
                 "train_sha256": training["sha256"],
                 "train_rows": training["rows"],
@@ -800,7 +852,6 @@ def train(rnd):
         if previous is not None:
             evidence_refs.append(previous["candidate_id"])
 
-        drift = feature_drift_summary(x_tr, x_va)
         base_drift = _parent_drift_vs_train(parent_bundle, x_va)
         if base_drift is not None:
             drift.update(base_drift)
@@ -811,7 +862,7 @@ def train(rnd):
                 "round": rnd.round_index,
                 "status": "skipped_race" if skip_race else "no_eligible_candidate",
                 "parent": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
-                "drift_z": round(float(drift.get("mean_abs_z_vs_base_scaler", drift.get("mean_abs_z", 0.0))), 3),
+                "drift_z": round(float(drift.get("mean_abs_z_vs_base_scaler", drift.get("mean_abs_z_shift", drift.get("mean_abs_z", 0.0)))), 3),
                 "allowed_candidate_ids": [],
                 "preferred_candidate_id": "keep",
                 "evidence_refs": [],
@@ -828,7 +879,7 @@ def train(rnd):
                     "minimum_required": MINIMUM_ATTEMPTS,
                     "quota_probe_required": quota_probe,
                 },
-                "drift_z": round(float(drift.get("mean_abs_z_vs_base_scaler", drift.get("mean_abs_z", 0.0))), 3),
+                "drift_z": round(float(drift.get("mean_abs_z_vs_base_scaler", drift.get("mean_abs_z_shift", drift.get("mean_abs_z", 0.0)))), 3),
                 "parent": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
                 "floor": round(float(baseline_eval["metrics"][metric]), 4 if rnd.dataset_key == "A" else 2),
                 "candidate_table": compact_candidate_table(rnd.dataset_key, parent_eval, evaluated, max_rows=4),
