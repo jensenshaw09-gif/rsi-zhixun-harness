@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $SdkArchive,
     [Parameter(Mandatory)] [string] $OfficialBaselines,
     [Parameter(Mandatory)] [string] $OutputTar,
-    [string] $Tag = 'zhixun-harness:1.0.4-v15'
+    [string] $Tag = 'zhixun-harness:1.0.5-v17'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,7 +11,7 @@ $source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $sdk = (Resolve-Path -LiteralPath $SdkArchive).Path
 $baselines = (Resolve-Path -LiteralPath $OfficialBaselines).Path
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputTar)
-$expected = '7AFD282D6B5FD889D64D0515A67D169806970E36200689B18D2040026167A4AF'
+$expected = 'BB5C616081DE975D8F932A20CC00FD489E701E7585B69FDB52982BD669A305E6'
 if ((Get-FileHash -LiteralPath $sdk -Algorithm SHA256).Hash -ne $expected) { throw 'Official SDK archive SHA-256 mismatch.' }
 if (Test-Path -LiteralPath $output) { throw "Output already exists: $output" }
 if (!(Test-Path -LiteralPath (Split-Path -Parent $output) -PathType Container)) { throw 'Output directory does not exist.' }
@@ -25,7 +25,7 @@ $packs = @('cpu-a-guide-20261110-v1', 'cpu-b-rul-20261110-v1', 'cpu-c-guide-2026
 $modules = @('__init__.py', 'data.py', 'model.py', 'train.py', 'predict.py')
 try {
     New-Item -ItemType Directory -Path $sdkContext -Force | Out-Null
-    Copy-Item -LiteralPath $sdk -Destination (Join-Path $sdkContext 'contest-harness-sdk-1.0.4.tar.gz')
+    Copy-Item -LiteralPath $sdk -Destination (Join-Path $sdkContext 'contest-harness-sdk-1.0.5.tar.gz')
     foreach ($pack in $packs) {
         $packSource = Join-Path $baselines "$pack/baselines"
         $packTarget = Join-Path $baselineContext "$pack/baselines"
