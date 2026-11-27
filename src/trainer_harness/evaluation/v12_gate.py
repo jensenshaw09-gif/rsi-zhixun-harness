@@ -14,7 +14,7 @@ from .c_tail import LOW_RUL_LIMIT, MINIMUM_LOW_RUL_ROWS, tail_metrics
 from .public_regression import PUBLIC_REGRESSION_MIN_ROWS
 
 V12_GATE_POLICY = {
-    "schema_version": 3,
+    "schema_version": 4,
     "mode": "v13_non_inferior_net_gain_entity_guarded",
     "a_class_drop_max": POLICY["a_class_drop_max"],
     "b_relative_mae_rise_max": POLICY["b_relative_mae_rise_max"],
@@ -22,6 +22,8 @@ V12_GATE_POLICY = {
     "c_positive_error_p95_relative_rise_max": POLICY["c_positive_error_p95_relative_rise_max"],
     "c_nasa_non_worsening": True,
     "c_low_rul_p95_non_worsening": True,
+    "c_low_rul_p95_cond_nasa_slack_max": 0.5,
+    "c_low_rul_p95_cond_nasa_drop_min_rel": 0.05,
     "entity_group_mean_non_worsening": True,
     "entity_rmse_relative_rise_max": 0.25,
     "entity_rmse_absolute_rise_max": 15.0,
@@ -212,6 +214,7 @@ def v12_gate(
     *,
     entity_count: int | None = None,
     baseline_eval: dict[str, Any] | None = None,
+    allow_nasa_tail_slack: bool = False,
 ) -> dict[str, Any]:
     """V12 non-inferior protection + net primary gain + baseline floor gate."""
     result: dict[str, Any] = {
@@ -345,6 +348,17 @@ def v12_gate(
             result["primary_reason"] = "c_tail_evidence_invalid"
             return result
         if float(c_low) > float(p_low) + 1e-9:
+            nasa_drop = float(pm["nasa_mean"]) - float(cm["nasa_mean"])
+            gp95_non_worse = float(cm["positive_error_p95"]) <= float(pm["positive_error_p95"]) + 1e-9
+            cond_slack = min(0.5, 0.0075 * float(p_low))
+            if (
+                allow_nasa_tail_slack
+                and nasa_drop >= max(2000.0, 0.05 * float(pm["nasa_mean"]))
+                and gp95_non_worse
+                and (float(c_low) - float(p_low)) <= cond_slack + 1e-9
+            ):
+                result.update(decision="adopt_candidate", primary_reason="adopt_cond_nasa_tail")
+                return result
             result["primary_reason"] = "c_low_rul_tail_worsened"
             return result
 

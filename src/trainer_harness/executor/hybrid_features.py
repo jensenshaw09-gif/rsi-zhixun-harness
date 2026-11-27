@@ -507,8 +507,14 @@ class TaskCFeatureTransformer:
             centers = s_scaled.mean(axis=0, keepdims=True)
             routes = np.zeros(len(arr), dtype=np.int64)
         else:
+            if len(s_scaled) > 16_384:
+                rng = np.random.default_rng(self.seed)
+                sample_idx = np.sort(rng.choice(len(s_scaled), size=16_384, replace=False))
+                fit_pts = s_scaled[sample_idx]
+            else:
+                fit_pts = s_scaled
             km = KMeans(n_clusters=max_k, n_init=3, max_iter=100, random_state=self.seed)
-            km.fit(s_scaled)
+            km.fit(fit_pts)
             centers = km.cluster_centers_
             order = np.lexsort((centers[:, 2], centers[:, 1], centers[:, 0]))
             centers = centers[order]
@@ -595,6 +601,14 @@ class TaskCFeatureTransformer:
         """49 regime-normalized quadratic + HI features for Ridge."""
         sensors_norm, s_clipped = self._normalized_parts(x)
         return np.hstack((sensors_norm, sensors_norm * sensors_norm, s_clipped, self._health_indicators(sensors_norm)))
+
+    def transform_hgb_and_quad_hi(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Compute both 28-dim HGB and 49-dim Ridge matrices in a single normalization pass."""
+        sensors_norm, s_clipped = self._normalized_parts(x)
+        hi = self._health_indicators(sensors_norm)
+        x_hgb = np.hstack((sensors_norm, s_clipped, hi))
+        x_quad = np.hstack((sensors_norm, sensors_norm * sensors_norm, s_clipped, hi))
+        return x_hgb, x_quad
 
     def _fast_one_parts(self, row: list[float]) -> tuple[list[float], list[float]]:
         if (

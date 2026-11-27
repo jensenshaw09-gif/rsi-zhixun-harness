@@ -98,6 +98,28 @@ class V12GatingSelectionTest(unittest.TestCase):
             msg=res["primary_reason"],
         )
 
+    def test_v165_conditional_nasa_tail_slack_guards(self):
+        # Strictly requires allow_nasa_tail_slack=True, >=5% & >=2000 NASA drop, gp95 non-worse, and low_p95 delta <=0.5.
+        y = np.concatenate([np.full(40, 20.0), np.full(40, 150.0)])
+        p_pred = y + np.concatenate([np.full(36, 40.0), np.full(4, 59.0), np.full(40, 150.0)])  # big NASA spike on high RUL
+        c_pred = y + np.concatenate([np.full(36, 40.0), np.full(4, 59.4), np.full(40, 10.0)])  # slashes NASA, +0.4 low_p95, drops gp95
+        p_eval = compute_validation_metrics("C", p_pred, y)
+        c_eval = compute_validation_metrics("C", c_pred, y)
+        # Default strict gate (e.g. same-data epoch rerun) rejects.
+        strict_res = v12_gate("C", p_eval, c_eval, baseline_eval=p_eval, allow_nasa_tail_slack=False)
+        self.assertEqual(strict_res["decision"], "keep_current")
+        self.assertEqual(strict_res["primary_reason"], "c_low_rul_tail_worsened")
+        # Bounded conditional slack on new data adopts.
+        cond_res = v12_gate("C", p_eval, c_eval, baseline_eval=p_eval, allow_nasa_tail_slack=True)
+        self.assertEqual(cond_res["decision"], "adopt_candidate")
+        self.assertEqual(cond_res["primary_reason"], "adopt_cond_nasa_tail")
+        # Exceeding +0.5 low_p95 still rejects even with massive NASA improvement.
+        c_pred_too_high = y + np.concatenate([np.full(36, 40.0), np.full(4, 60.0), np.full(40, 10.0)])
+        c_eval_too_high = compute_validation_metrics("C", c_pred_too_high, y)
+        fail_res = v12_gate("C", p_eval, c_eval_too_high, baseline_eval=p_eval, allow_nasa_tail_slack=True)
+        self.assertEqual(fail_res["decision"], "keep_current")
+        self.assertEqual(fail_res["primary_reason"], "c_low_rul_tail_worsened")
+
 
 if __name__ == "__main__":
     unittest.main()

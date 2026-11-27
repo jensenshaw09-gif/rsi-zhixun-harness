@@ -460,6 +460,80 @@ class HybridModelTests(unittest.TestCase):
                 one_c = predict_one(reloaded_c, va_c[idx]["inputs"])["outputs"]["value"]
                 np.testing.assert_allclose(one_c, float(batch_c[idx]), atol=1e-12)
 
+    def test_v16_stage1_shared_transforms_priority_order_and_blend_trunk_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Shared transform_hgb_and_quad_hi parity + deterministic >16384 KMeans fit
+            trf = TaskCFeatureTransformer(seed=7).fit(
+                np.random.default_rng(7).normal(size=(17000, 24))
+            )
+            sample_x = np.random.default_rng(8).normal(size=(64, 24))
+            hgb_joint, quad_joint = trf.transform_hgb_and_quad_hi(sample_x)
+            np.testing.assert_allclose(hgb_joint, trf.transform_hgb_hi(sample_x), atol=1e-12)
+            np.testing.assert_allclose(quad_joint, trf.transform_quad_hi(sample_x), atol=1e-12)
+
+            # 2. Tight deadline keeps C Ridge + log1p HGB + ensemble ahead of MSE HGB & residuals
+            prev_c = tmp_path / "prev_c"
+            prev_c.mkdir()
+            _write_dummy_mlp(prev_c / BASE_CHECKPOINT_FILENAME, "C")
+            parent_c = load_bundle("C", prev_c)
+            tr_c = _make_dummy_c_rows(120, seed=401, n_regimes=3)
+            va_c = _make_dummy_c_rows(30, seed=402, n_regimes=3)
+            x_tr_c, y_tr_c, _, m_tr_c = extract_dataset("C", tr_c)
+            x_va_c, y_va_c, _, m_va_c = extract_dataset("C", va_c)
+            telem_c: dict = {}
+            cands_c = race_candidates(
+                "C", 1, parent_c, x_tr_c, y_tr_c, m_tr_c, x_va_c, y_va_c, m_va_c,
+                cpu_budget_s=4.0, telemetry=telem_c, seed=42,
+            )
+            cids_c = [c["candidate_id"] for c in cands_c]
+            self.assertIn("c_hgb_log1p", cids_c)
+            self.assertIn("c_ens_d5_balanced", cids_c)
+            self.assertIn("c_ens_d5_logd5", cids_c)
+            self.assertLess(cids_c.index("c_ridge_quad_a100"), cids_c.index("c_hgb_log1p"))
+            self.assertLess(cids_c.index("c_hgb_log1p"), cids_c.index("c_resid_ridge_quad"))
+            self.assertIsNotNone(telem_c.get("time_to_first_hybrid_s"))
+
+            # 3. Task B puts b_dimless_sqrt & b_dimless_ens ahead of legacy Ridge and residuals
+            prev_b = tmp_path / "prev_b"
+            prev_b.mkdir()
+            _write_dummy_mlp(prev_b / BASE_CHECKPOINT_FILENAME, "B")
+            parent_b = load_bundle("B", prev_b)
+            tr_b = _make_dummy_b_rows(120, seed=501)
+            va_b = _make_dummy_b_rows(30, seed=502)
+            x_tr_b, y_tr_b, _, m_tr_b = extract_dataset("B", tr_b)
+            x_va_b, y_va_b, _, m_va_b = extract_dataset("B", va_b)
+            cands_b = race_candidates(
+                "B", 1, parent_b, x_tr_b, y_tr_b, m_tr_b, x_va_b, y_va_b, m_va_b,
+                cpu_budget_s=4.0, seed=42,
+            )
+            cids_b = [c["candidate_id"] for c in cands_b]
+            self.assertLess(cids_b.index("b_dimless_sqrt"), cids_b.index("b_ridge_unw_a100"))
+            self.assertLess(cids_b.index("b_dimless_ens"), cids_b.index("b_resid_ridge_a100"))
+
+            # 4. blend_bundles syncs checkpoint.npz to surviving active base_mlp when pruned (<0.02)
+            c_ens = next(c["model_obj"] for c in cands_c if c["candidate_id"] == "c_ens_log_ridge_mlp")
+            tiny_blend = blend_bundles(c_ens, parent_c, 0.05, candidate_id="tiny_alpha")
+            base_comps = [comp for comp in tiny_blend.components if comp.family == "base_mlp"]
+            self.assertEqual(len(base_comps), 1)
+            self.assertIsNone(base_comps[0].mlp_override)
+            self.assertEqual(
+                int(tiny_blend.base_mlp.meta["steps"]),
+                int(parent_c.base_mlp.meta["steps"]),
+            )
+            np.testing.assert_allclose(
+                tiny_blend.base_mlp.params["w1"],
+                parent_c.base_mlp.params["w1"],
+                atol=1e-12,
+            )
+            c_blend15 = next(c for c in cands_c if c["candidate_id"] == "c_blend_parent_15")
+            np.testing.assert_allclose(
+                c_blend15["val_preds"],
+                predict_batch(c_blend15["model_obj"], x_va_c),
+                atol=1e-12,
+            )
+
 
 def _macro_f1_np(probs: np.ndarray, y: np.ndarray) -> float:
     pred = probs.argmax(axis=1)

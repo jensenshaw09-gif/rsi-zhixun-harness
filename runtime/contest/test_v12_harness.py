@@ -633,6 +633,107 @@ class V12HarnessTests(unittest.TestCase):
                     "empty_training",
                 )
 
+    def test_v16_race_window_preserves_post_race_reserve_and_skips_double_parent_blend(self):
+        # Even at remaining=25s on a 48s round, budget respects full 22s post-race reserve (no 5s leak).
+        budget, _, reserve = submission._compute_race_window(48.0, 25.0, is_refresh_round=False)
+        self.assertAlmostEqual(reserve, 22.0)
+        self.assertAlmostEqual(budget, 3.0)
+        budget_tight, _, _ = submission._compute_race_window(48.0, 20.0, is_refresh_round=False)
+        self.assertEqual(budget_tight, 0.0)
+        budget_refresh, _, _ = submission._compute_race_window(120.0, 90.0, is_refresh_round=True)
+        self.assertAlmostEqual(budget_refresh, submission.RACE_BUDGET_REFRESH_CAP)
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            prev = tmp_path / "prev"
+            prev.mkdir()
+            _write_dummy_mlp(prev / BASE_CHECKPOINT_FILENAME, "C")
+            from trainer_harness.executor.hybrid_models import load_bundle, predict_batch
+            from trainer_harness.executor.hybrid_features import extract_dataset
+            from trainer_harness.evaluation.v12_gate import compute_validation_metrics
+
+            parent_b = load_bundle("C", prev)
+            va_rows = _make_dummy_c_rows(64, seed=11, n_regimes=3)
+            x_va, y_va, _, _ = extract_dataset("C", va_rows)
+            p_preds = predict_batch(parent_b, x_va)
+            p_ev = compute_validation_metrics("C", p_preds, y_va)
+            raw_only_anchor = [{
+                "candidate_id": "c_blend_parent_30",
+                "family": "ensemble",
+                "params": {"base": "c_hgb_log1p", "alpha": 0.3, "anchor": "parent"},
+                "val_preds": p_preds,
+                "train_wall_s": 0.001,
+                "model_obj": parent_b,
+            }]
+            ev_list = submission._evaluate_and_refine_candidates(
+                "C", parent_b, p_preds, p_ev, p_ev, raw_only_anchor, x_va, y_va, entity_count=None
+            )
+            self.assertEqual([e["candidate_id"] for e in ev_list], ["c_blend_parent_30"])
+
+    def test_v16_stage2_complementary_blend_and_last_race_sync(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            prev = tmp_path / "prev"
+            prev.mkdir()
+            _write_dummy_mlp(prev / BASE_CHECKPOINT_FILENAME, "B")
+            from trainer_harness.executor.hybrid_models import load_bundle, predict_batch
+            from trainer_harness.executor.hybrid_features import extract_dataset
+            from trainer_harness.evaluation.v12_gate import compute_validation_metrics
+
+            parent_b = load_bundle("B", prev)
+            va_rows = _make_dummy_b_rows(70, seed=71)
+            x_va, y_va, _, _ = extract_dataset("B", va_rows)
+            p_base_preds = predict_batch(parent_b, x_va)
+            # Parent has slight upward bias (+5), candidate has strong downward offset (-18) so cand > parent alone
+            # while alpha=0.25 blend cancels +5 bias and beats parent RMSE!
+            import copy
+            biased_parent = copy.deepcopy(parent_b)
+            biased_parent.base_mlp.params["b2"] = biased_parent.base_mlp.params["b2"] + (
+                (np.mean(y_va) + 5.0 - float(np.mean(p_base_preds))) / float(biased_parent.base_mlp.meta["target_scale"])
+            )
+            p_preds = predict_batch(biased_parent, x_va)
+            biased_parent.base_mlp_bytes = b"biased-parent"
+            neg_cand = copy.deepcopy(parent_b)
+            neg_cand.base_mlp.params["b2"] = neg_cand.base_mlp.params["b2"] + (
+                (np.mean(y_va) - 18.0 - float(np.mean(p_base_preds))) / float(neg_cand.base_mlp.meta["target_scale"])
+            )
+            neg_cand.base_mlp_bytes = b"neg-cand"
+            comp_preds = predict_batch(neg_cand, x_va)
+            p_ev = compute_validation_metrics("B", p_preds, y_va)
+            c_ev = compute_validation_metrics("B", comp_preds, y_va)
+            self.assertGreater(c_ev["metrics"]["rmse"], p_ev["metrics"]["rmse"])
+
+            raw_cands = [{
+                "candidate_id": "b_complementary_raw",
+                "family": "base_mlp",
+                "params": {},
+                "val_preds": comp_preds,
+                "train_wall_s": 0.1,
+                "model_obj": neg_cand,
+            }]
+            ev_list = submission._evaluate_and_refine_candidates(
+                "B", biased_parent, p_preds, p_ev, p_ev, raw_cands, x_va, y_va, entity_count=None
+            )
+            adopted_ids = [e["candidate_id"] for e in ev_list if e["gate"]["decision"] == "adopt_candidate"]
+            self.assertTrue(any(cid.startswith("b_complementary_raw_p") for cid in adopted_ids))
+
+            # Verify last_race tail metrics update on adoption (Round 1 -> saved_states[0]["last_race"]).
+            work = tmp_path / "work"
+            work.mkdir()
+            tr_rows = _make_dummy_b_rows(120, seed=72)
+            base_sha = sha256(prev / BASE_CHECKPOINT_FILENAME)
+            with (
+                patch.object(submission, "WORKSPACE", work),
+                patch.dict(submission.BASELINES, {"B": base_sha}),
+            ):
+                rnd1 = _make_round("B", prev, tr_rows, va_rows, round_index=1, host_metric_value=1.0)
+                submission.train(rnd1)
+                lr = rnd1.saved_states[0]["last_race"]
+                cand_rmse = rnd1.finish.call_args.kwargs["configuration"]["iteration"]["candidate"]["candidate_metrics"]["rmse"]
+                cand_grp_max = rnd1.finish.call_args.kwargs["configuration"]["iteration"]["candidate"]["candidate_metrics"].get("group_rmse_max")
+                self.assertEqual(lr.get("parent_group_rmse_max"), cand_grp_max)
+                self.assertLess(cand_rmse, 999.0)
+
 
 if __name__ == "__main__":
     unittest.main()
