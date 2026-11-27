@@ -488,6 +488,8 @@ class HybridModelTests(unittest.TestCase):
                 cpu_budget_s=4.0, telemetry=telem_c, seed=42,
             )
             cids_c = [c["candidate_id"] for c in cands_c]
+            self.assertIn("c_hgb_log1p", cids_c)
+            self.assertIn("c_ens_d5_balanced", cids_c)
             self.assertLess(cids_c.index("c_ridge_quad_a100"), cids_c.index("c_hgb_log1p"))
             self.assertLess(cids_c.index("c_hgb_log1p"), cids_c.index("c_resid_ridge_quad"))
             self.assertIsNotNone(telem_c.get("time_to_first_hybrid_s"))

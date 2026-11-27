@@ -71,6 +71,7 @@ POST_RACE_RESERVE_MAX = 22.0
 RACE_BUDGET_NORMAL_CAP = 14.0
 RACE_BUDGET_REFRESH_CAP = 8.0
 BLEND_REFINEMENT_ALPHAS = (0.9, 0.85, 0.8, 0.65, 0.55, 0.35, 0.25, 0.15, 0.08)
+COMPLEMENT_BLEND_ALPHAS = (0.35, 0.25, 0.15, 0.08)
 
 
 def _post_race_reserve(wall_limit: float) -> float:
@@ -540,6 +541,21 @@ def _small_delta_eligible(
     )
 
 
+def _same_parent_and_data(
+    attempts: list[dict[str, Any]],
+    last_race: dict[str, Any],
+    identity: dict[str, Any],
+    training: dict[str, Any],
+    selection: dict[str, Any],
+) -> bool:
+    return (
+        len(attempts) >= MINIMUM_ATTEMPTS
+        and last_race.get("result_bundle_sha256") == identity["bundle_sha256"]
+        and last_race.get("train_sha256") == training["sha256"]
+        and last_race.get("validation_sha256") == selection["sha256"]
+    )
+
+
 def _should_skip_race(
     attempts: list[dict[str, Any]],
     round_index: int,
@@ -551,12 +567,7 @@ def _should_skip_race(
     drift: dict[str, Any] | None = None,
 ) -> tuple[bool, bool, bool]:
     """Decide whether local candidate racing can skip, reopening on entities, tail regression, drift, or periodic refresh."""
-    same_parent_and_data = (
-        len(attempts) >= MINIMUM_ATTEMPTS
-        and last_race.get("result_bundle_sha256") == identity["bundle_sha256"]
-        and last_race.get("train_sha256") == training["sha256"]
-        and last_race.get("validation_sha256") == selection["sha256"]
-    )
+    same_parent_and_data = _same_parent_and_data(attempts, last_race, identity, training, selection)
     prev_entities = set(last_race.get("released_entity_signatures") or [])
     curr_entities = set(training.get("released_entity_signatures") or [])
     new_entities_seen = bool(curr_entities - prev_entities) if curr_entities else False
@@ -657,19 +668,30 @@ def _evaluate_and_refine_candidates(
         min(eligible, key=lambda c: candidate_rank_key(dataset, c)) if eligible else None
     )
 
-    improving_raw = [
+    unblended_pool = [
         c for c in evaluated
         if (c.get("params") or {}).get("anchor") != "parent"
         and (c.get("family") != "ensemble" or not str(c["candidate_id"]).endswith(("_70", "_50")))
     ]
     improving_raw = [
-        c for c in improving_raw
+        c for c in unblended_pool
         if net_primary_gain(dataset, parent_primary, c["eval"]["metrics"][primary_key])
     ]
     improving_raw.sort(key=lambda c: candidate_rank_key(dataset, c))
 
-    for base_cand in improving_raw[:3]:
-        for alpha in BLEND_REFINEMENT_ALPHAS:
+    non_winning_ids = {c["candidate_id"] for c in improving_raw[:3]}
+    complementary_raw = sorted(
+        (c for c in unblended_pool if c["candidate_id"] not in non_winning_ids),
+        key=lambda c: candidate_rank_key(dataset, c),
+    )[:2]
+
+    refine_specs = [
+        *((cand, BLEND_REFINEMENT_ALPHAS) for cand in improving_raw[:3]),
+        *((cand, COMPLEMENT_BLEND_ALPHAS) for cand in complementary_raw),
+    ]
+
+    for base_cand, alpha_grid in refine_specs:
+        for alpha in alpha_grid:
             cid = f"{base_cand['candidate_id']}_p{int(round(alpha * 100))}"
             if cid in seen_ids:
                 continue
@@ -906,16 +928,29 @@ def train(rnd):
             )
         race_wall_s = round(time.monotonic() - t_race_start, 3)
 
-        top_rejections = [
-            {
-                "id": c["candidate_id"],
-                "reason": c["gate"]["primary_reason"],
-                metric: round(float(c["eval"]["metrics"][metric]), 4 if rnd.dataset_key == "A" else 2),
-            }
-            for c in evaluated
+        top_rejections = []
+        pm_parent = parent_eval["metrics"]
+        rejected_pool = [
+            c for c in evaluated
             if c["gate"]["decision"] != "adopt_candidate"
             and (c.get("params") or {}).get("anchor") != "parent"
-        ][:4]
+        ]
+        for c in rejected_pool[:4]:
+            cm = c["eval"]["metrics"]
+            rej_item = {
+                "id": c["candidate_id"],
+                "reason": c["gate"]["primary_reason"],
+                metric: round(float(cm[metric]), 4 if rnd.dataset_key == "A" else 2),
+                f"d_{metric}": round(float(cm[metric]) - float(pm_parent[metric]), 4 if rnd.dataset_key == "A" else 3),
+            }
+            if rnd.dataset_key == "C":
+                if cm.get("nasa_mean") is not None and pm_parent.get("nasa_mean") is not None:
+                    rej_item["d_nasa"] = round(float(cm["nasa_mean"]) - float(pm_parent["nasa_mean"]), 1)
+                if cm.get("low_rul_positive_error_p95") is not None and pm_parent.get("low_rul_positive_error_p95") is not None:
+                    rej_item["d_low_p95"] = round(
+                        float(cm["low_rul_positive_error_p95"]) - float(pm_parent["low_rul_positive_error_p95"]), 3
+                    )
+            top_rejections.append(rej_item)
 
         eligible = [c for c in evaluated if c["gate"]["decision"] == "adopt_candidate"]
         quota_probe = False
@@ -1002,11 +1037,28 @@ def train(rnd):
 
         if choice["kind"] == "keep" or best_eligible is None:
             status = "no_improving_candidate" if best_eligible is None else "model_kept"
-            reason = (
-                "本地多候选赛马未发现满足非劣保护且净提升的新候选，跳过宿主上传以节省预算。"
-                if best_eligible is None
-                else f"模型选择保留父检查点：{choice['hypothesis']}"
-            )
+            if skip_race:
+                is_dup = _same_parent_and_data(attempts, last_race, identity, training, selection)
+                race_outcome = "skipped_duplicate_window" if is_dup else "skipped_small_delta"
+                reason = (
+                    "训练/验证投影与父产物均未变化，跳过重复赛马以节省预算。"
+                    if is_dup
+                    else "大数据集增量未达重搜阈值且处于刷新间隔内，按调度策略暂缓赛马。"
+                )
+            elif best_eligible is None:
+                has_trunc = bool(race_telemetry.get("truncated_stages"))
+                race_outcome = "budget_truncated_no_eligible" if has_trunc else "gate_rejected_all"
+                if top_rejections:
+                    top0 = top_rejections[0]
+                    reason = (
+                        f"已评估 {len(evaluated)} 个候选，无一同时通过保护门与净提升："
+                        f"最优 {top0['id']} ({metric}={top0[metric]}, d_{metric}={top0[f'd_{metric}']:+g}, 拒因={top0['reason']})。"
+                    )
+                else:
+                    reason = "本地多候选赛马未发现满足非劣保护且净提升的新候选，跳过宿主上传以节省预算。"
+            else:
+                race_outcome = "llm_kept_parent"
+                reason = f"模型选择保留父检查点：{choice['hypothesis']}"
             return _finish_iteration(
                 rnd,
                 progress,
@@ -1016,6 +1068,7 @@ def train(rnd):
                 force_save_state=not skip_race,
                 extra_config={
                     "v12_race": {
+                        "outcome": race_outcome,
                         "candidates_raced": len(evaluated),
                         "eligible_count": len(eligible),
                         "race_wall_seconds": race_wall_s,
@@ -1023,6 +1076,7 @@ def train(rnd):
                         "reserved_post_race_seconds": round(reserved_post_race, 2),
                         "time_to_first_hybrid_s": race_telemetry.get("time_to_first_hybrid_s"),
                         "truncated_stages": race_telemetry.get("truncated_stages", []),
+                        "parent_metrics": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
                         "top_rejections": top_rejections,
                         "fallback_used": choice["fallback_used"],
                     }
@@ -1083,6 +1137,7 @@ def train(rnd):
         active_components = summarize_active_components(reloaded_bundle)
         mlp_epochs_after = int(reloaded_bundle.base_mlp.meta.get("epochs", 0))
         mlp_steps_after = int(reloaded_bundle.base_mlp.meta.get("steps", 0))
+        mlp_rolled_back = mlp_steps_after < int(identity["steps"])
         report_payload = {
             "schema_version": 3,
             "task_id": rnd.dataset_key,
@@ -1096,7 +1151,9 @@ def train(rnd):
             "base_mlp_epochs_before": identity["epochs"],
             "base_mlp_epochs_after": mlp_epochs_after,
             "base_mlp_steps_before": identity["steps"],
+            "base_mlp_steps_direct_parent": identity["steps"],
             "base_mlp_steps_after": mlp_steps_after,
+            "base_mlp_rolled_back": mlp_rolled_back,
             "parent_bundle_sha256": identity["bundle_sha256"],
             "candidate_bundle_sha256": cand_bundle_sha,
             "train_sha256": training["sha256"],
@@ -1112,9 +1169,10 @@ def train(rnd):
         }
         (cand_dir / "training.json").write_text(_encode(report_payload) + "\n", encoding="utf-8")
 
+        rollback_note = "（融合优先保留活跃旧主干）" if mlp_rolled_back else ""
         change_summary = (
-            f"V13本地赛马选出 {chosen_cand['candidate_id']} ({chosen_cand['family']})，"
-            f"BaseMLP 步数 {identity['steps']}->{mlp_steps_after}，落盘回读通过完整保护门。"
+            f"V16本地赛马选出 {chosen_cand['candidate_id']} ({chosen_cand['family']})，"
+            f"BaseMLP 步数 {identity['steps']}->{mlp_steps_after}{rollback_note}，落盘回读通过完整保护门。"
         )
         record = {
             "round": rnd.round_index,
@@ -1126,7 +1184,10 @@ def train(rnd):
             "parent_checkpoint_sha256": identity["sha256"],
             "candidate_checkpoint_sha256": cand_ckpt_sha,
             "base_mlp_steps_before": identity["steps"],
+            "base_mlp_steps_direct_parent": identity["steps"],
             "base_mlp_steps_after": mlp_steps_after,
+            "base_mlp_rolled_back": mlp_rolled_back,
+            "active_components": active_components,
             "checkpoint_paths": checkpoint_paths,
             "train_sha256": training["sha256"],
             "training_rows": training["rows"],
@@ -1212,7 +1273,11 @@ def train(rnd):
             selected = artifact_id
         record["selected_artifact_id"] = selected
         if adopt and not skip_race:
+            cm_adopted = cand_eval["metrics"]
             state["last_race"]["result_bundle_sha256"] = cand_bundle_sha
+            state["last_race"]["parent_nasa"] = cm_adopted.get("nasa_mean")
+            state["last_race"]["parent_low_rul_p95"] = cm_adopted.get("low_rul_positive_error_p95")
+            state["last_race"]["parent_group_rmse_max"] = cm_adopted.get("group_rmse_max")
 
         return _finish_iteration(
             rnd,

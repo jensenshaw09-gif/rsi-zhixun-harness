@@ -2044,25 +2044,28 @@ def _race_task_c(
             first_hybrid_s = round(time.perf_counter() - t_start, 4)
 
     # Tier 2 & 3: Prioritize c_hgb_log1p FIRST so strong asymmetric-tail hybrid is scoreable immediately;
-    # run c_hgb_mse only when remaining deadline allows full balanced ensembles.
+    # run c_hgb_mse (d4) and c_hgb_mse_d5 when remaining deadline allows richer balanced & tail ensembles.
     n_iter = 60 if len(x_train) > 50000 else 100
+    n_iter_d5 = 80 if len(x_train) > 50000 else 100
     min_leaf = min(80, max(5, len(x_train) // 10))
+    min_leaf_d5 = min(60, max(5, len(x_train) // 10))
     est_hgb_s = 0.7 if len(x_train) > 50000 else 0.15
     hgb_records: dict[str, dict[str, Any]] = {}
-    for cid, use_log in (
-        ("c_hgb_log1p", True),
-        ("c_hgb_mse", False),
+    for cid, max_it, max_d, lr_h, min_l, l2_r, use_log in (
+        ("c_hgb_log1p", n_iter, 4, 0.09, min_leaf, 8.0, True),
+        ("c_hgb_mse", n_iter, 4, 0.09, min_leaf, 8.0, False),
+        ("c_hgb_mse_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, False),
     ):
         if _remaining_race_s(deadline_mono) < est_hgb_s:
             truncated_stages.append(cid)
             break
         t1 = time.perf_counter()
         hgb = HistGradientBoostingRegressor(
-            max_iter=n_iter,
-            max_depth=4,
-            learning_rate=0.09,
-            min_samples_leaf=min_leaf,
-            l2_regularization=8.0,
+            max_iter=max_it,
+            max_depth=max_d,
+            learning_rate=lr_h,
+            min_samples_leaf=min_l,
+            l2_regularization=l2_r,
             random_state=seed,
         )
         y_fit = np.log1p(y_train) if use_log else y_train
@@ -2087,17 +2090,17 @@ def _race_task_c(
             mlp_bundle=mlp_bundle,
             convex_comps=[(comp, 0.75)],
             base_weight=0.25,
-            metadata={"max_iter": n_iter, "log1p": use_log, "base_mlp_weight": 0.25},
+            metadata={"max_iter": max_it, "max_depth": max_d, "log1p": use_log, "base_mlp_weight": 0.25},
         )
         rec = _make_record(
             cid,
             comp.family,
-            {"max_iter": n_iter, "log1p": use_log},
+            {"max_iter": max_it, "max_depth": max_d, "log1p": use_log},
             bundle,
             _fast_c_preds(bundle),
             feat_time + (time.perf_counter() - t1),
         )
-        # Keep raw MSE HGB as an ensemble building block; only expose log1p HGB standalone under asymmetric NASA tail risk.
+        # Keep raw MSE HGBs as ensemble building blocks; only expose log1p HGB standalone under asymmetric NASA tail risk.
         if use_log:
             records.append(rec)
             if first_hybrid_s is None:
@@ -2132,8 +2135,13 @@ def _race_task_c(
 
     r_std = ridge_records.get("c_ridge_quad_a100")
     h_mse = hgb_records.get("c_hgb_mse")
+    h_d5 = hgb_records.get("c_hgb_mse_d5")
     h_log = hgb_records.get("c_hgb_log1p")
 
+    if h_d5 and h_log and r_std:
+        _build_c_ens("c_ens_d5_balanced", [(h_d5, 0.35), (h_log, 0.15), (r_std, 0.25)], 0.25)
+    if h_d5 and h_mse and h_log and r_std:
+        _build_c_ens("c_ens_d5_low_mix", [(h_d5, 0.20), (h_mse, 0.15), (h_log, 0.15), (r_std, 0.25)], 0.25)
     if h_mse and h_log and r_std:
         _build_c_ens("c_ens_balanced", [(h_mse, 0.35), (h_log, 0.15), (r_std, 0.25)], 0.25)
         _build_c_ens("c_ens_tail_safe", [(h_mse, 0.25), (h_log, 0.15), (r_std, 0.30)], 0.30)
