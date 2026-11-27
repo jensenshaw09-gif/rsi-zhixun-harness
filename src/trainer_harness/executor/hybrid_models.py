@@ -2368,8 +2368,8 @@ def _race_task_c(
     if h_d5 and h_log and h_log_d5 and h_sqrt_d5 and r_std:
         _build_c_ens(
             "c_ens_d5_nasa_guard",
-            [(h_d5, 0.20), (h_log_d5, 0.25), (h_log, 0.15), (h_sqrt_d5, 0.15), (r_std, 0.10)],
-            0.15,
+            [(h_d5, 0.20), (h_sqrt_d5, 0.15), (h_log_d5, 0.10), (h_log, 0.10), (r_std, 0.25)],
+            0.20,
         )
     if h_sqrt_d5 and h_log_d5 and r_std:
         _build_c_ens("c_ens_sqrt_log_d5", [(h_sqrt_d5, 0.30), (h_log_d5, 0.30), (r_std, 0.20)], 0.20)
