@@ -68,7 +68,7 @@ MAXIMUM_ATTEMPTS = 10
 ITERATION_STATE_FILE = "contest-iterations.json"
 ITERATION_UPLOAD_RESERVE = 10
 POST_RACE_RESERVE_MAX = 22.0
-RACE_BUDGET_NORMAL_CAP = 14.0
+RACE_BUDGET_NORMAL_CAP = 16.0
 RACE_BUDGET_REFRESH_CAP = 8.0
 BLEND_REFINEMENT_ALPHAS = (0.9, 0.85, 0.8, 0.65, 0.55, 0.35, 0.25, 0.15, 0.08)
 COMPLEMENT_BLEND_ALPHAS = (0.35, 0.25, 0.15, 0.08)
@@ -647,7 +647,11 @@ def _evaluate_and_refine_candidates(
     y_val,
     entity_count,
     group_keys=None,
+    allow_cond_nasa_tail=False,
 ):
+    def _slack_allowed(family_name):
+        return bool(allow_cond_nasa_tail) and "resid" not in str(family_name or "")
+
     evaluated = []
     seen_ids = set()
     for cand in raw_candidates:
@@ -657,7 +661,12 @@ def _evaluate_and_refine_candidates(
         seen_ids.add(cid)
         ev = compute_validation_metrics(dataset, cand["val_preds"], y_val, group_keys=group_keys)
         decision = v12_gate(
-            dataset, parent_eval, ev, entity_count=entity_count, baseline_eval=baseline_eval
+            dataset,
+            parent_eval,
+            ev,
+            entity_count=entity_count,
+            baseline_eval=baseline_eval,
+            allow_nasa_tail_slack=_slack_allowed(cand.get("family")),
         )
         evaluated.append({**cand, "eval": ev, "gate": decision})
 
@@ -691,6 +700,7 @@ def _evaluate_and_refine_candidates(
     ]
 
     for base_cand, alpha_grid in refine_specs:
+        cand_slack = _slack_allowed(base_cand.get("family"))
         for alpha in alpha_grid:
             cid = f"{base_cand['candidate_id']}_p{int(round(alpha * 100))}"
             if cid in seen_ids:
@@ -698,7 +708,12 @@ def _evaluate_and_refine_candidates(
             fast_preds = _clip_or_tiebreak_blend(dataset, alpha, base_cand["val_preds"], parent_preds)
             fast_ev = compute_validation_metrics(dataset, fast_preds, y_val, group_keys=group_keys)
             fast_decision = v12_gate(
-                dataset, parent_eval, fast_ev, entity_count=entity_count, baseline_eval=baseline_eval
+                dataset,
+                parent_eval,
+                fast_ev,
+                entity_count=entity_count,
+                baseline_eval=baseline_eval,
+                allow_nasa_tail_slack=cand_slack,
             )
             if fast_decision["decision"] != "adopt_candidate":
                 continue
@@ -714,7 +729,12 @@ def _evaluate_and_refine_candidates(
             blend_preds = predict_batch(blended_bundle, x_va)
             ev = compute_validation_metrics(dataset, blend_preds, y_val, group_keys=group_keys)
             decision = v12_gate(
-                dataset, parent_eval, ev, entity_count=entity_count, baseline_eval=baseline_eval
+                dataset,
+                parent_eval,
+                ev,
+                entity_count=entity_count,
+                baseline_eval=baseline_eval,
+                allow_nasa_tail_slack=cand_slack and ("resid" not in blended_bundle.family),
             )
             if decision["decision"] != "adopt_candidate":
                 continue
@@ -894,6 +914,11 @@ def train(rnd):
             wall_limit, remaining_now, is_refresh_round
         )
 
+        allow_cond_tail_base = bool(last_race) and (
+            training["sha256"] != last_race.get("train_sha256")
+            or selection["sha256"] != last_race.get("validation_sha256")
+        )
+
         race_telemetry: dict[str, Any] = {}
         t_race_start = time.monotonic()
         if skip_race:
@@ -925,6 +950,7 @@ def train(rnd):
                 y_va,
                 selection["entity_count"],
                 group_keys=va_groups,
+                allow_cond_nasa_tail=allow_cond_tail_base,
             )
         race_wall_s = round(time.monotonic() - t_race_start, 3)
 
@@ -1111,6 +1137,7 @@ def train(rnd):
             cand_eval,
             entity_count=selection["entity_count"],
             baseline_eval=baseline_eval,
+            allow_nasa_tail_slack=allow_cond_tail_base and ("resid" not in reloaded_bundle.family),
         )
         if not quota_probe and verified_gate["decision"] != "adopt_candidate":
             return _finish_iteration(

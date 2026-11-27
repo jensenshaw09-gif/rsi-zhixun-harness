@@ -2055,6 +2055,7 @@ def _race_task_c(
         ("c_hgb_log1p", n_iter, 4, 0.09, min_leaf, 8.0, True),
         ("c_hgb_mse", n_iter, 4, 0.09, min_leaf, 8.0, False),
         ("c_hgb_mse_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, False),
+        ("c_hgb_log1p_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, True),
     ):
         if _remaining_race_s(deadline_mono) < est_hgb_s:
             truncated_stages.append(cid)
@@ -2137,7 +2138,10 @@ def _race_task_c(
     h_mse = hgb_records.get("c_hgb_mse")
     h_d5 = hgb_records.get("c_hgb_mse_d5")
     h_log = hgb_records.get("c_hgb_log1p")
+    h_log_d5 = hgb_records.get("c_hgb_log1p_d5")
 
+    if h_d5 and h_log and h_log_d5 and r_std:
+        _build_c_ens("c_ens_d5_logd5", [(h_d5, 0.30), (h_log, 0.10), (h_log_d5, 0.10), (r_std, 0.25)], 0.25)
     if h_d5 and h_log and r_std:
         _build_c_ens("c_ens_d5_balanced", [(h_d5, 0.35), (h_log, 0.15), (r_std, 0.25)], 0.25)
     if h_d5 and h_mse and h_log and r_std:
