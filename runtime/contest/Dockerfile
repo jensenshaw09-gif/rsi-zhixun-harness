@@ -2,10 +2,10 @@
 FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS dependencies
 COPY runtime/contest/requirements.txt /tmp/requirements.txt
 RUN --mount=from=contest_sdk,target=/official,readonly \
-    echo '7afd282d6b5fd889d64d0515a67d169806970e36200689b18d2040026167a4af  /official/contest-harness-sdk-1.0.4.tar.gz' | sha256sum -c - \
+    echo 'bb5c616081de975d8f932a20cc00fd489e701e7585b69fdb52982bd669a305e6  /official/contest-harness-sdk-1.0.5.tar.gz' | sha256sum -c - \
     && python -m pip install --no-cache-dir --target /opt/harness-deps --require-hashes -r /tmp/requirements.txt \
-    && python -m pip install --no-cache-dir --no-deps --target /opt/harness-deps /official/contest-harness-sdk-1.0.4.tar.gz \
-    && tar -xOzf /official/contest-harness-sdk-1.0.4.tar.gz contest-harness-sdk-1.0.4/template/harness.py > /opt/harness.py
+    && python -m pip install --no-cache-dir --no-deps --target /opt/harness-deps /official/contest-harness-sdk-1.0.5.tar.gz \
+    && tar -xOzf /official/contest-harness-sdk-1.0.5.tar.gz contest-harness-sdk-1.0.5/template/harness.py > /opt/harness.py
 
 FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
 COPY --from=dependencies /opt/harness-deps /opt/harness-deps

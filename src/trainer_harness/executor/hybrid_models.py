@@ -50,7 +50,7 @@ from .hybrid_features import (
 HYBRID_BUNDLE_FORMAT = "contest.hybrid-bundle.v1"
 HYBRID_MODEL_FILENAME = "hybrid_model.pkl"
 BASE_CHECKPOINT_FILENAME = "checkpoint.npz"
-MAX_COMPONENTS = 6
+MAX_COMPONENTS = 8
 MIN_COMPONENT_WEIGHT = 0.02
 
 _PACK_BY_DATASET = {
@@ -844,6 +844,32 @@ def _normalize_components(components: list[HybridComponent]) -> list[HybridCompo
     return [*convex, *residuals]
 
 
+def _parent_residual_bundle(
+    parent_bundle: HybridBundle,
+    residual_comps: list[tuple[HybridComponent, float]],
+    *,
+    family: str,
+    metadata: dict[str, Any] | None = None,
+) -> HybridBundle:
+    """Attach damped residual corrector(s) directly on top of the active parent_bundle."""
+    comps = [copy.copy(c) for c in parent_bundle.components]
+    for comp, weight in residual_comps:
+        res_copy = copy.copy(comp)
+        res_copy.is_residual = True
+        res_copy.weight = float(weight)
+        comps.append(res_copy)
+    return HybridBundle(
+        dataset_key=parent_bundle.dataset_key,
+        task=parent_bundle.task,
+        family=family,
+        round_index=parent_bundle.round_index,
+        base_mlp=parent_bundle.base_mlp,
+        base_mlp_bytes=parent_bundle.base_mlp_bytes,
+        components=_normalize_components(comps),
+        metadata=dict(metadata or {}),
+    )
+
+
 def blend_bundles(
     new_bundle: HybridBundle,
     parent_bundle: HybridBundle,
@@ -1291,9 +1317,24 @@ def _race_task_a(
                 lr_records.append(rec)
 
     best_lr: dict[str, Any] | None = None
+    rec_z_cand = next((r for r in lr_records if r["candidate_id"] == "a_lr_sensor_z_c0.5"), None)
     if lr_records:
         lr_records.sort(key=lambda r: _macro_f1(r["val_preds"], y_val), reverse=True)
         best_lr = lr_records[0]
+        if rec_z_cand is not None and best_lr["candidate_id"] != rec_z_cand["candidate_id"]:
+            ens_sz = blend_bundles(
+                rec_z_cand["model_obj"], best_lr["model_obj"], 0.30, candidate_id="a_ens_log_sensorz_30"
+            )
+            records.append(
+                _make_record(
+                    "a_ens_log_sensorz_30",
+                    "ensemble",
+                    {"base": best_lr["candidate_id"], "sensor_z": "a_lr_sensor_z_c0.5", "alpha": 0.30},
+                    ens_sz,
+                    predict_batch(ens_sz, x_val),
+                    0.001,
+                )
+            )
         for alpha in (0.7, 0.5):
             cid = f"a_blend_parent_{int(alpha * 100)}"
             blended = blend_bundles(best_lr["model_obj"], parent_bundle, alpha, candidate_id=cid)
@@ -1605,6 +1646,174 @@ def _race_task_b(
     else:
         truncated_stages.append("b_dimless_log1p")
 
+    if _remaining_race_s(deadline_mono) >= est_b_hgb:
+        t1 = time.perf_counter()
+        w_b_rec = np.linspace(0.4, 2.0, len(x_train), dtype=np.float64)
+        w_b_rec /= w_b_rec.mean()
+        hgb_v15_rec = HistGradientBoostingRegressor(
+            loss="squared_error",
+            max_iter=150,
+            max_depth=4,
+            learning_rate=0.07,
+            min_samples_leaf=b_min_leaf,
+            l2_regularization=5.0,
+            random_state=seed,
+        )
+        hgb_v15_rec.fit(x_tr_v15_raw, y_train_sqrt, sample_weight=w_b_rec)
+        comp_v15_rec = HybridComponent(
+            name="b_dimless_sqrt_recency",
+            family="hgb_sqrt",
+            weight=0.90,
+            estimator=hgb_v15_rec,
+            transformer=transformer,
+            target_transform="sqrt",
+            transform_mode="v15_raw",
+        )
+        bundle_v15_rec = _anchored_bundle(
+            dataset_key="B",
+            task="regression",
+            family="ensemble",
+            round_index=round_index,
+            mlp_bundle=mlp_bundle,
+            convex_comps=[(comp_v15_rec, 0.90)],
+            base_weight=0.10,
+            metadata={"max_iter": 150, "target_transform": "sqrt", "weighting": "recency"},
+        )
+        records.append(
+            _make_record(
+                "b_dimless_sqrt_recency",
+                "hgb_sqrt",
+                {"max_iter": 150, "target_transform": "sqrt", "weighting": "recency"},
+                bundle_v15_rec,
+                predict_batch(bundle_v15_rec, x_val),
+                v15_feat_time + (time.perf_counter() - t1),
+            )
+        )
+
+    if _remaining_race_s(deadline_mono) >= est_b_hgb:
+        t1 = time.perf_counter()
+        hgb_v15_reg = HistGradientBoostingRegressor(
+            loss="squared_error",
+            max_iter=120,
+            max_depth=4,
+            learning_rate=0.06,
+            min_samples_leaf=min(60, max(2, len(x_train) // 5)),
+            l2_regularization=15.0,
+            random_state=seed,
+        )
+        hgb_v15_reg.fit(x_tr_v15_raw, y_train_sqrt)
+        comp_v15_reg = HybridComponent(
+            name="b_dimless_sqrt_reg",
+            family="hgb_sqrt",
+            weight=0.90,
+            estimator=hgb_v15_reg,
+            transformer=transformer,
+            target_transform="sqrt",
+            transform_mode="v15_raw",
+        )
+        bundle_v15_reg = _anchored_bundle(
+            dataset_key="B",
+            task="regression",
+            family="ensemble",
+            round_index=round_index,
+            mlp_bundle=mlp_bundle,
+            convex_comps=[(comp_v15_reg, 0.90)],
+            base_weight=0.10,
+            metadata={"max_iter": 120, "target_transform": "sqrt", "l2": 15.0},
+        )
+        records.append(
+            _make_record(
+                "b_dimless_sqrt_reg",
+                "hgb_sqrt",
+                {"max_iter": 120, "target_transform": "sqrt", "l2": 15.0},
+                bundle_v15_reg,
+                predict_batch(bundle_v15_reg, x_val),
+                v15_feat_time + (time.perf_counter() - t1),
+            )
+        )
+
+    # Direct damped parent-residual correction on dimensionless features for R8-style window shifts
+    if round_index > 1 and not parent_bundle.is_plain_base_mlp and _remaining_race_s(deadline_mono) > 0.35:
+        t1 = time.perf_counter()
+        parent_tr_b = predict_batch(parent_bundle, x_train)
+        parent_va_b = predict_batch(parent_bundle, x_val)
+        r_parent_b = np.clip(y_train - parent_tr_b, -250.0, 250.0)
+        ridge_pb = Ridge(alpha=200.0, random_state=seed)
+        ridge_pb.fit(x_tr_v15_s, r_parent_b)
+        fit_t_pb = v15_feat_time + (time.perf_counter() - t1)
+        va_pb_ridge = np.asarray(transformer.transform_v15_scaled(x_val) @ ridge_pb.coef_ + float(ridge_pb.intercept_), dtype=np.float64)
+        for gamma in (0.40, 0.20):
+            cid = f"b_resid_parent_ridge_g{int(round(gamma * 100))}"
+            comp_pb = HybridComponent(
+                name=cid,
+                family="ridge",
+                weight=gamma,
+                estimator=ridge_pb,
+                transformer=transformer,
+                transform_mode="v15_scaled",
+                coef=ridge_pb.coef_.copy(),
+                intercept=float(ridge_pb.intercept_),
+                is_residual=True,
+            )
+            bundle_pb = _parent_residual_bundle(
+                parent_bundle,
+                [(comp_pb, gamma)],
+                family="residual_ridge",
+                metadata={"residual_over": "parent_bundle", "gamma": gamma, "alpha": 200.0},
+            )
+            records.append(
+                _make_record(
+                    cid,
+                    "residual_ridge",
+                    {"residual_over": "parent_bundle", "gamma": gamma},
+                    bundle_pb,
+                    np.maximum(0.0, parent_va_b + gamma * va_pb_ridge),
+                    fit_t_pb,
+                )
+            )
+        if _remaining_race_s(deadline_mono) > 0.25:
+            t1 = time.perf_counter()
+            hgb_pb = HistGradientBoostingRegressor(
+                loss="squared_error",
+                max_iter=60,
+                max_depth=3,
+                learning_rate=0.06,
+                min_samples_leaf=min(40, max(2, len(x_train) // 8)),
+                l2_regularization=10.0,
+                random_state=seed,
+            )
+            hgb_pb.fit(x_tr_v15_raw, r_parent_b)
+            fit_t_pbh = v15_feat_time + (time.perf_counter() - t1)
+            va_pb_hgb = np.asarray(hgb_pb.predict(transformer.transform_v15_raw(x_val)), dtype=np.float64)
+            for gamma in (0.40, 0.20):
+                cid = f"b_resid_parent_hgb_g{int(round(gamma * 100))}"
+                comp_pbh = HybridComponent(
+                    name=cid,
+                    family="hgb",
+                    weight=gamma,
+                    estimator=hgb_pb,
+                    transformer=transformer,
+                    target_transform="identity",
+                    transform_mode="v15_raw",
+                    is_residual=True,
+                )
+                bundle_pbh = _parent_residual_bundle(
+                    parent_bundle,
+                    [(comp_pbh, gamma)],
+                    family="residual_hgb",
+                    metadata={"residual_over": "parent_bundle", "gamma": gamma, "max_depth": 3},
+                )
+                records.append(
+                    _make_record(
+                        cid,
+                        "residual_hgb",
+                        {"residual_over": "parent_bundle", "gamma": gamma},
+                        bundle_pbh,
+                        np.maximum(0.0, parent_va_b + gamma * va_pb_hgb),
+                        fit_t_pbh,
+                    )
+                )
+
     # Compute 102-dim legacy raw/scaled transforms only when remaining budget allows fallback Ridge/HGB branches
     x_tr_raw: np.ndarray | None = None
     x_tr_s: np.ndarray | None = None
@@ -1908,8 +2117,9 @@ def _race_task_b(
                 )
             )
 
-    if records:
-        best_single = min(records, key=lambda r: _rmse(r["val_preds"], y_val))
+    non_parent_res = [r for r in records if (r.get("params") or {}).get("residual_over") != "parent_bundle"]
+    if non_parent_res:
+        best_single = min(non_parent_res, key=lambda r: _rmse(r["val_preds"], y_val))
         for alpha in (0.7, 0.5, 0.3):
             cid = f"b_blend_parent_{int(alpha * 100)}"
             blended = blend_bundles(best_single["model_obj"], parent_bundle, alpha, candidate_id=cid)
@@ -2051,11 +2261,12 @@ def _race_task_c(
     min_leaf_d5 = min(60, max(5, len(x_train) // 10))
     est_hgb_s = 0.7 if len(x_train) > 50000 else 0.15
     hgb_records: dict[str, dict[str, Any]] = {}
-    for cid, max_it, max_d, lr_h, min_l, l2_r, use_log in (
-        ("c_hgb_log1p", n_iter, 4, 0.09, min_leaf, 8.0, True),
-        ("c_hgb_mse", n_iter, 4, 0.09, min_leaf, 8.0, False),
-        ("c_hgb_mse_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, False),
-        ("c_hgb_log1p_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, True),
+    for cid, max_it, max_d, lr_h, min_l, l2_r, tmode in (
+        ("c_hgb_log1p", n_iter, 4, 0.09, min_leaf, 8.0, "log1p"),
+        ("c_hgb_mse", n_iter, 4, 0.09, min_leaf, 8.0, "identity"),
+        ("c_hgb_mse_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "identity"),
+        ("c_hgb_log1p_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "log1p"),
+        ("c_hgb_sqrt_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "sqrt"),
     ):
         if _remaining_race_s(deadline_mono) < est_hgb_s:
             truncated_stages.append(cid)
@@ -2069,20 +2280,33 @@ def _race_task_c(
             l2_regularization=l2_r,
             random_state=seed,
         )
-        y_fit = np.log1p(y_train) if use_log else y_train
+        if tmode == "log1p":
+            y_fit = np.log1p(y_train)
+            family_name = "hgb_log1p"
+        elif tmode == "sqrt":
+            y_fit = np.sqrt(np.maximum(0.0, y_train))
+            family_name = "hgb_sqrt"
+        else:
+            y_fit = y_train
+            family_name = "hgb"
         hgb.fit(x_tr_hgb, y_fit)
-        family_name = "hgb_log1p" if use_log else "hgb"
         comp = HybridComponent(
             name=cid,
             family=family_name,
             weight=0.75,
             estimator=hgb,
             transformer=transformer,
-            target_transform="log1p" if use_log else "identity",
+            target_transform=tmode,
             transform_mode="hgb_hi",
         )
         raw_h = hgb.predict(x_va_hgb)
-        comp_va_raw[cid] = np.maximum(0.0, np.expm1(np.clip(raw_h, 0.0, 12.0)) if use_log else raw_h)
+        if tmode == "log1p":
+            comp_va_raw[cid] = np.maximum(0.0, np.expm1(np.clip(raw_h, 0.0, 12.0)))
+        elif tmode == "sqrt":
+            s_raw = np.maximum(0.0, raw_h)
+            comp_va_raw[cid] = s_raw * s_raw
+        else:
+            comp_va_raw[cid] = raw_h
         bundle = _anchored_bundle(
             dataset_key="C",
             task="regression",
@@ -2091,18 +2315,18 @@ def _race_task_c(
             mlp_bundle=mlp_bundle,
             convex_comps=[(comp, 0.75)],
             base_weight=0.25,
-            metadata={"max_iter": max_it, "max_depth": max_d, "log1p": use_log, "base_mlp_weight": 0.25},
+            metadata={"max_iter": max_it, "max_depth": max_d, "target_transform": tmode, "base_mlp_weight": 0.25},
         )
         rec = _make_record(
             cid,
             comp.family,
-            {"max_iter": max_it, "max_depth": max_d, "log1p": use_log},
+            {"max_iter": max_it, "max_depth": max_d, "target_transform": tmode},
             bundle,
             _fast_c_preds(bundle),
             feat_time + (time.perf_counter() - t1),
         )
-        # Keep raw MSE HGBs as ensemble building blocks; only expose log1p HGB standalone under asymmetric NASA tail risk.
-        if use_log:
+        # Keep raw MSE HGBs as ensemble building blocks; expose log1p/sqrt HGB standalone under asymmetric NASA tail risk.
+        if tmode in ("log1p", "sqrt"):
             records.append(rec)
             if first_hybrid_s is None:
                 first_hybrid_s = round(time.perf_counter() - t_start, 4)
@@ -2139,7 +2363,16 @@ def _race_task_c(
     h_d5 = hgb_records.get("c_hgb_mse_d5")
     h_log = hgb_records.get("c_hgb_log1p")
     h_log_d5 = hgb_records.get("c_hgb_log1p_d5")
+    h_sqrt_d5 = hgb_records.get("c_hgb_sqrt_d5")
 
+    if h_d5 and h_log and h_log_d5 and h_sqrt_d5 and r_std:
+        _build_c_ens(
+            "c_ens_d5_nasa_guard",
+            [(h_d5, 0.20), (h_sqrt_d5, 0.15), (h_log_d5, 0.10), (h_log, 0.10), (r_std, 0.25)],
+            0.20,
+        )
+    if h_sqrt_d5 and h_log_d5 and r_std:
+        _build_c_ens("c_ens_sqrt_log_d5", [(h_sqrt_d5, 0.30), (h_log_d5, 0.30), (r_std, 0.20)], 0.20)
     if h_d5 and h_log and h_log_d5 and r_std:
         _build_c_ens("c_ens_d5_logd5", [(h_d5, 0.30), (h_log, 0.10), (h_log_d5, 0.10), (r_std, 0.25)], 0.25)
     if h_d5 and h_log and r_std:
@@ -2252,6 +2485,59 @@ def _race_task_c(
     else:
         truncated_stages.append("c_residuals")
 
+    # Direct damped parent-residual HGB for late-drift regime tail spikes (e.g. R9 NASA jump)
+    est_parent_resid = 1.8 if len(x_train) > 50_000 else 0.30
+    if (
+        round_index > 1
+        and not parent_bundle.is_plain_base_mlp
+        and _remaining_race_s(deadline_mono) >= est_parent_resid
+    ):
+        t1 = time.perf_counter()
+        parent_tr_c = predict_batch(parent_bundle, x_train)
+        parent_va_c = predict_batch(parent_bundle, x_val)
+        r_parent_c = np.clip(y_train - parent_tr_c, -180.0, 180.0)
+        # Emphasize low-RUL and parent overestimate rows to curb asymmetric NASA spikes
+        w_parent_c = np.where((y_train < 105.0) | (r_parent_c < -15.0), 1.6, 1.0)
+        hgb_pc = HistGradientBoostingRegressor(
+            max_iter=60,
+            max_depth=3,
+            learning_rate=0.07,
+            min_samples_leaf=min(100, max(10, len(x_train) // 20)),
+            l2_regularization=12.0,
+            random_state=seed,
+        )
+        hgb_pc.fit(x_tr_hgb, r_parent_c, sample_weight=w_parent_c)
+        fit_t_pc = feat_time + (time.perf_counter() - t1)
+        va_pc_raw = np.asarray(hgb_pc.predict(x_va_hgb), dtype=np.float64)
+        for gamma in (0.35, 0.20):
+            cid = f"c_resid_parent_hgb_g{int(round(gamma * 100))}"
+            comp_pc = HybridComponent(
+                name=cid,
+                family="hgb",
+                weight=gamma,
+                estimator=hgb_pc,
+                transformer=transformer,
+                target_transform="identity",
+                transform_mode="hgb_hi",
+                is_residual=True,
+            )
+            bundle_pc = _parent_residual_bundle(
+                parent_bundle,
+                [(comp_pc, gamma)],
+                family="residual_hgb",
+                metadata={"residual_over": "parent_bundle", "gamma": gamma, "max_depth": 3},
+            )
+            records.append(
+                _make_record(
+                    cid,
+                    "residual_hgb",
+                    {"residual_over": "parent_bundle", "gamma": gamma},
+                    bundle_pc,
+                    np.maximum(0.0, parent_va_c + gamma * va_pc_raw),
+                    fit_t_pc,
+                )
+            )
+
     if len(resid_records) >= 2:
         resid_records.sort(key=lambda r: _rmse(r["val_preds"], y_val))
         r1 = resid_records[0]["model_obj"].components[1]
@@ -2278,8 +2564,9 @@ def _race_task_c(
                 )
             )
 
-    if records:
-        anchors: list[dict[str, Any]] = [min(records, key=lambda r: _rmse(r["val_preds"], y_val))]
+    non_parent_res_c = [r for r in records if (r.get("params") or {}).get("residual_over") != "parent_bundle"]
+    if non_parent_res_c:
+        anchors: list[dict[str, Any]] = [min(non_parent_res_c, key=lambda r: _rmse(r["val_preds"], y_val))]
         ens_bal = next((r for r in records if r["candidate_id"] == "c_ens_balanced"), None)
         if ens_bal is not None and ens_bal["candidate_id"] != anchors[0]["candidate_id"]:
             anchors.append(ens_bal)

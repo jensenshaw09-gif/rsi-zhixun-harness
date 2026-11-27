@@ -70,8 +70,11 @@ ITERATION_UPLOAD_RESERVE = 10
 POST_RACE_RESERVE_MAX = 22.0
 RACE_BUDGET_NORMAL_CAP = 16.0
 RACE_BUDGET_REFRESH_CAP = 8.0
-BLEND_REFINEMENT_ALPHAS = (0.9, 0.85, 0.8, 0.65, 0.55, 0.35, 0.25, 0.15, 0.08)
-COMPLEMENT_BLEND_ALPHAS = (0.35, 0.25, 0.15, 0.08)
+RACE_BUDGET_OFFICIAL_NORMAL_CAP = 32.0
+RACE_BUDGET_OFFICIAL_REFRESH_CAP = 20.0
+BLEND_REFINEMENT_ALPHAS = (0.9, 0.85, 0.8, 0.65, 0.55, 0.35, 0.30, 0.25, 0.15, 0.08)
+COMPLEMENT_BLEND_ALPHAS = (0.50, 0.35, 0.25, 0.15, 0.08, 0.04)
+CROSS_BLEND_ALPHAS = (0.35, 0.25, 0.15)
 
 
 def _post_race_reserve(wall_limit: float) -> float:
@@ -81,7 +84,10 @@ def _post_race_reserve(wall_limit: float) -> float:
 def _compute_race_window(wall_limit: float, remaining_now: float, is_refresh_round: bool) -> tuple[float, float, float]:
     reserved = _post_race_reserve(wall_limit)
     avail = max(0.0, float(remaining_now) - reserved)
-    cap = RACE_BUDGET_REFRESH_CAP if is_refresh_round else RACE_BUDGET_NORMAL_CAP
+    if wall_limit >= 600.0 and remaining_now >= 300.0:
+        cap = RACE_BUDGET_OFFICIAL_REFRESH_CAP if is_refresh_round else RACE_BUDGET_OFFICIAL_NORMAL_CAP
+    else:
+        cap = RACE_BUDGET_REFRESH_CAP if is_refresh_round else RACE_BUDGET_NORMAL_CAP
     budget = min(avail, cap)
     return budget, time.monotonic() + budget, reserved
 
@@ -680,6 +686,7 @@ def _evaluate_and_refine_candidates(
     unblended_pool = [
         c for c in evaluated
         if (c.get("params") or {}).get("anchor") != "parent"
+        and (c.get("params") or {}).get("residual_over") != "parent_bundle"
         and (c.get("family") != "ensemble" or not str(c["candidate_id"]).endswith(("_70", "_50")))
     ]
     improving_raw = [
@@ -692,12 +699,79 @@ def _evaluate_and_refine_candidates(
     complementary_raw = sorted(
         (c for c in unblended_pool if c["candidate_id"] not in non_winning_ids),
         key=lambda c: candidate_rank_key(dataset, c),
-    )[:2]
+    )[:4]
 
     refine_specs = [
         *((cand, BLEND_REFINEMENT_ALPHAS) for cand in improving_raw[:3]),
         *((cand, COMPLEMENT_BLEND_ALPHAS) for cand in complementary_raw),
     ]
+
+    # Dual-candidate cross-blend (best RMSE x best NASA) for Task C when singletons hit Pareto trade-offs
+    if dataset == "C" and len(unblended_pool) >= 2:
+        best_rmse_u = min(unblended_pool, key=lambda c: float(c["eval"]["metrics"]["rmse"]))
+        by_nasa = sorted(
+            unblended_pool,
+            key=lambda c: (float(c["eval"]["metrics"].get("nasa_mean", float("inf"))), float(c["eval"]["metrics"]["rmse"])),
+        )
+        cross_pairs = [
+            (best_rmse_u, cand_n)
+            for cand_n in by_nasa[:2]
+            if cand_n["candidate_id"] != best_rmse_u["candidate_id"]
+        ]
+        for cand_a, cand_b in cross_pairs:
+            cross_slack = _slack_allowed(cand_a.get("family")) and _slack_allowed(cand_b.get("family"))
+            for alpha in CROSS_BLEND_ALPHAS:
+                cid = f"{cand_a['candidate_id']}_x_{cand_b['candidate_id']}_a{int(round(alpha * 100))}"
+                if cid in seen_ids:
+                    continue
+                fast_preds = _clip_or_tiebreak_blend(dataset, alpha, cand_a["val_preds"], cand_b["val_preds"])
+                fast_ev = compute_validation_metrics(dataset, fast_preds, y_val, group_keys=group_keys)
+                fast_dec = v12_gate(
+                    dataset,
+                    parent_eval,
+                    fast_ev,
+                    entity_count=entity_count,
+                    baseline_eval=baseline_eval,
+                    allow_nasa_tail_slack=cross_slack,
+                )
+                if fast_dec["decision"] != "adopt_candidate":
+                    continue
+                if best_eligible is not None and (
+                    candidate_rank_key(dataset, {"candidate_id": cid, "eval": fast_ev})
+                    >= candidate_rank_key(dataset, best_eligible)
+                ):
+                    continue
+                blended_cross = blend_bundles(cand_a["model_obj"], cand_b["model_obj"], alpha, candidate_id=cid)
+                cross_preds = predict_batch(blended_cross, x_va)
+                ev = compute_validation_metrics(dataset, cross_preds, y_val, group_keys=group_keys)
+                decision = v12_gate(
+                    dataset,
+                    parent_eval,
+                    ev,
+                    entity_count=entity_count,
+                    baseline_eval=baseline_eval,
+                    allow_nasa_tail_slack=cross_slack and ("resid" not in blended_cross.family),
+                )
+                if decision["decision"] != "adopt_candidate":
+                    continue
+                cand_entry_preview = {"candidate_id": cid, "eval": ev}
+                if best_eligible is None or candidate_rank_key(dataset, cand_entry_preview) < candidate_rank_key(
+                    dataset, best_eligible
+                ):
+                    seen_ids.add(cid)
+                    entry = {
+                        "candidate_id": cid,
+                        "family": "ensemble",
+                        "params": {"a": cand_a["candidate_id"], "b": cand_b["candidate_id"], "alpha": alpha, "anchor": "parent"},
+                        "val_preds": cross_preds,
+                        "train_wall_s": 0.001,
+                        "model_obj": blended_cross,
+                        "eval": ev,
+                        "gate": decision,
+                    }
+                    evaluated.append(entry)
+                    best_eligible = entry
+                    break
 
     for base_cand, alpha_grid in refine_specs:
         cand_slack = _slack_allowed(base_cand.get("family"))
