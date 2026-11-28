@@ -12,6 +12,7 @@ import numpy as np
 from .api import CLASSES, POLICY, primary_metric_valid, regression_metrics
 from .c_tail import LOW_RUL_LIMIT, MINIMUM_LOW_RUL_ROWS, tail_metrics
 from .public_regression import PUBLIC_REGRESSION_MIN_ROWS
+from ..executor.hybrid_features import build_pseudo_group_keys
 
 V12_GATE_POLICY = {
     "schema_version": 4,
@@ -77,6 +78,7 @@ def compute_validation_metrics(
     *,
     x_val: np.ndarray | None = None,
     group_keys: list[str] | None = None,
+    pseudo_group_keys: list[str] | None = None,
     include_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """Compute vectorized public validation metrics, panels, and optional diagnostics."""
@@ -151,6 +153,28 @@ def compute_validation_metrics(
             metrics["group_rmse_mean"] = float(sum(group_rmses) / len(group_rmses))
             metrics["group_rmse_max"] = float(max(group_rmses))
             entity_groups = per_group
+    pseudo_groups = None
+    if entity_groups is None and n >= PUBLIC_REGRESSION_MIN_ROWS:
+        pg_keys = pseudo_group_keys
+        if pg_keys is None and x_val is not None and len(x_val) == n:
+            pg_keys = build_pseudo_group_keys(task_id, x_val, y_1d)
+        if pg_keys is not None and len(pg_keys) == n and all(isinstance(g, str) and g for g in pg_keys):
+            pg_idx: dict[str, list[int]] = {}
+            for idx, gname in enumerate(pg_keys):
+                pg_idx.setdefault(gname, []).append(idx)
+            if len(pg_idx) >= 2:
+                per_pg = {}
+                for gname, idxs in pg_idx.items():
+                    err_g = preds_1d[idxs] - y_1d[idxs]
+                    per_pg[gname] = {
+                        "rows": len(idxs),
+                        "rmse": float(np.sqrt(np.mean(err_g * err_g))),
+                        "mae": float(np.mean(np.abs(err_g))),
+                    }
+                pg_rmses = [item["rmse"] for item in per_pg.values()]
+                metrics["pseudo_group_rmse_mean"] = float(sum(pg_rmses) / len(pg_rmses))
+                metrics["pseudo_group_rmse_max"] = float(max(pg_rmses))
+                pseudo_groups = per_pg
     result = {
         "task_id": task_id,
         "rows": n,
@@ -158,6 +182,7 @@ def compute_validation_metrics(
         "metrics": metrics,
         "panels": panels,
         "groups": entity_groups,
+        "pseudo_groups": pseudo_groups,
     }
     if include_diagnostics:
         err = preds_1d - y_1d
@@ -207,6 +232,11 @@ def _b_mae_protected(parent_mae: float, cand_mae: float) -> bool:
     return (float(cand_mae) - float(parent_mae)) / denom <= float(POLICY["b_relative_mae_rise_max"]) + 1e-12
 
 
+def pareto_nasa_rescue_rmse_tol(parent_rmse: float) -> float:
+    """Bounded RMSE tolerance allowed when a Task C candidate yields decisive NASA improvement."""
+    return min(0.25, 0.005 * float(parent_rmse))
+
+
 def v12_gate(
     task_id: str,
     parent_eval: dict[str, Any],
@@ -215,6 +245,7 @@ def v12_gate(
     entity_count: int | None = None,
     baseline_eval: dict[str, Any] | None = None,
     allow_nasa_tail_slack: bool = False,
+    allow_pareto_nasa_rescue: bool = False,
 ) -> dict[str, Any]:
     """V12 non-inferior protection + net primary gain + baseline floor gate."""
     result: dict[str, Any] = {
@@ -240,9 +271,28 @@ def v12_gate(
         return result
 
     primary_key = "macro_f1" if task_id == "A" else "rmse"
+    pareto_rescue_active = False
+    pareto_rmse_tol = 0.0
     if not net_primary_gain(task_id, pm.get(primary_key), cm.get(primary_key)):
-        result["primary_reason"] = "no_primary_gain"
-        return result
+        if task_id == "C" and allow_pareto_nasa_rescue:
+            p_rmse = pm.get("rmse")
+            c_rmse = cm.get("rmse")
+            p_nasa = pm.get("nasa_mean")
+            c_nasa = cm.get("nasa_mean")
+            if (
+                primary_metric_valid("C", p_rmse)
+                and primary_metric_valid("C", c_rmse)
+                and _finite_nonneg(p_nasa)
+                and _finite_nonneg(c_nasa)
+            ):
+                pareto_rmse_tol = pareto_nasa_rescue_rmse_tol(float(p_rmse))
+                d_rmse = float(c_rmse) - float(p_rmse)
+                nasa_drop = float(p_nasa) - float(c_nasa)
+                if d_rmse <= pareto_rmse_tol + 1e-9 and nasa_drop >= max(5000.0, 0.12 * float(p_nasa)):
+                    pareto_rescue_active = True
+        if not pareto_rescue_active:
+            result["primary_reason"] = "no_primary_gain"
+            return result
 
     if task_id == "A":
         support = parent_eval.get("support") or {}
@@ -272,7 +322,8 @@ def v12_gate(
             p_gmean = pm.get("group_rmse_mean")
             c_gmean = cm.get("group_rmse_mean")
             if _finite_nonneg(p_gmean) and _finite_nonneg(c_gmean):
-                if float(c_gmean) > float(p_gmean) + 1e-6:
+                gmean_tol = pareto_rmse_tol + 1e-9 if pareto_rescue_active else 1e-6
+                if float(c_gmean) > float(p_gmean) + gmean_tol:
                     result["primary_reason"] = "entity_group_mean_regressed"
                     return result
             rel_max = float(V12_GATE_POLICY["entity_rmse_relative_rise_max"])
@@ -304,14 +355,36 @@ def v12_gate(
         ):
             result["primary_reason"] = "invalid_public_panels"
             return result
+        panel_rmse_tol = pareto_rmse_tol + 1e-9 if pareto_rescue_active else 1e-9
         for idx, (pp, cp) in enumerate(zip(p_panels, c_panels, strict=True)):
             ppm, cpm = pp.get("metrics") or {}, cp.get("metrics") or {}
             if not primary_metric_valid(task_id, ppm.get("rmse")) or not primary_metric_valid(task_id, cpm.get("rmse")):
                 result["primary_reason"] = "invalid_public_metrics"
                 return result
-            if float(cpm["rmse"]) > float(ppm["rmse"]) + 1e-9:
+            if float(cpm["rmse"]) > float(ppm["rmse"]) + panel_rmse_tol:
                 result["primary_reason"] = f"panel_{idx}_rmse_regressed"
                 return result
+        p_pseudo = parent_eval.get("pseudo_groups")
+        c_pseudo = candidate_eval.get("pseudo_groups")
+        if isinstance(p_pseudo, dict) and isinstance(c_pseudo, dict) and len(p_pseudo) >= 2:
+            p_pgmean = pm.get("pseudo_group_rmse_mean")
+            c_pgmean = cm.get("pseudo_group_rmse_mean")
+            if _finite_nonneg(p_pgmean) and _finite_nonneg(c_pgmean):
+                pgmean_tol = pareto_rmse_tol + 1e-9 if pareto_rescue_active else max(0.5, 0.01 * float(p_pgmean))
+                if float(c_pgmean) > float(p_pgmean) + pgmean_tol:
+                    result["primary_reason"] = "pseudo_group_mean_regressed"
+                    return result
+            rel_max = float(V12_GATE_POLICY["entity_rmse_relative_rise_max"])
+            abs_max = float(V12_GATE_POLICY["entity_rmse_absolute_rise_max"])
+            for gname, p_item in p_pseudo.items():
+                c_item = c_pseudo.get(gname)
+                if not isinstance(c_item, dict):
+                    continue
+                pr = float(p_item["rmse"])
+                cr = float(c_item["rmse"])
+                if cr > pr + max(abs_max, rel_max * pr) + 1e-9:
+                    result["primary_reason"] = f"pseudo_group_regressed:{gname}"
+                    return result
 
     if task_id == "B":
         if not _b_mae_protected(pm.get("mae"), cm.get("mae")):
@@ -326,14 +399,31 @@ def v12_gate(
         return result
 
     # Task C protections: global P95, panel P95, NASA mean, low-RUL P95
-    if not _p95_protected(pm.get("positive_error_p95"), cm.get("positive_error_p95")):
-        result["primary_reason"] = "c_p95_regressed"
-        return result
-    if entity_count is None:
-        for idx, (pp, cp) in enumerate(zip(p_panels, c_panels, strict=True)):
-            if not _p95_protected(pp["metrics"].get("positive_error_p95"), cp["metrics"].get("positive_error_p95")):
-                result["primary_reason"] = f"panel_{idx}_p95_regressed"
-                return result
+    if pareto_rescue_active:
+        p_gp95 = pm.get("positive_error_p95")
+        c_gp95 = cm.get("positive_error_p95")
+        if not _finite_nonneg(p_gp95) or not _finite_nonneg(c_gp95):
+            result["primary_reason"] = "c_p95_regressed"
+            return result
+        if float(c_gp95) > float(p_gp95) + 1e-9:
+            result["primary_reason"] = "c_p95_regressed"
+            return result
+        if entity_count is None:
+            for idx, (pp, cp) in enumerate(zip(p_panels, c_panels, strict=True)):
+                pp95 = pp["metrics"].get("positive_error_p95")
+                cp95 = cp["metrics"].get("positive_error_p95")
+                if not _finite_nonneg(pp95) or not _finite_nonneg(cp95) or float(cp95) > float(pp95) + 1e-9:
+                    result["primary_reason"] = f"panel_{idx}_p95_regressed"
+                    return result
+    else:
+        if not _p95_protected(pm.get("positive_error_p95"), cm.get("positive_error_p95")):
+            result["primary_reason"] = "c_p95_regressed"
+            return result
+        if entity_count is None:
+            for idx, (pp, cp) in enumerate(zip(p_panels, c_panels, strict=True)):
+                if not _p95_protected(pp["metrics"].get("positive_error_p95"), cp["metrics"].get("positive_error_p95")):
+                    result["primary_reason"] = f"panel_{idx}_p95_regressed"
+                    return result
     if not _finite_nonneg(pm.get("nasa_mean")) or not _finite_nonneg(cm.get("nasa_mean")):
         result["primary_reason"] = "c_tail_evidence_invalid"
         return result
@@ -352,7 +442,8 @@ def v12_gate(
             gp95_non_worse = float(cm["positive_error_p95"]) <= float(pm["positive_error_p95"]) + 1e-9
             cond_slack = min(0.5, 0.0075 * float(p_low))
             if (
-                allow_nasa_tail_slack
+                not pareto_rescue_active
+                and allow_nasa_tail_slack
                 and nasa_drop >= max(2000.0, 0.05 * float(pm["nasa_mean"]))
                 and gp95_non_worse
                 and (float(c_low) - float(p_low)) <= cond_slack + 1e-9
@@ -362,7 +453,10 @@ def v12_gate(
             result["primary_reason"] = "c_low_rul_tail_worsened"
             return result
 
-    result.update(decision="adopt_candidate", primary_reason="adopt")
+    if pareto_rescue_active:
+        result.update(decision="adopt_candidate", primary_reason="adopt_pareto_nasa_rescue")
+    else:
+        result.update(decision="adopt_candidate", primary_reason="adopt")
     return result
 
 

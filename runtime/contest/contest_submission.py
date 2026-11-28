@@ -24,12 +24,15 @@ from trainer_harness.evaluation.v12_gate import (
     compute_validation_metrics,
     meets_baseline_floor,
     net_primary_gain,
+    pareto_nasa_rescue_rmse_tol,
     v12_gate,
 )
 from trainer_harness.executor.checkpoint import BASELINES, sha256
 from trainer_harness.executor.hybrid_features import (
+    build_pseudo_group_keys,
     extract_dataset,
     feature_drift_summary,
+    unlabeled_covariate_shift,
 )
 from trainer_harness.executor.hybrid_models import (
     BASE_CHECKPOINT_FILENAME,
@@ -642,6 +645,64 @@ def _clip_or_tiebreak_blend(dataset, alpha, cand_preds, parent_preds):
     return np.maximum(0.0, blended)
 
 
+def compute_drift_profile(
+    dataset_key: str,
+    round_index: int,
+    parent_bundle: HybridBundle,
+    parent_eval: dict[str, Any],
+    last_race: dict[str, Any],
+    training: dict[str, Any],
+    drift: dict[str, Any],
+    shift_info: dict[str, Any] | None,
+    *,
+    new_entities_seen: bool,
+    tail_regressed: bool,
+    wall_limit: float,
+    race_budget: float,
+) -> dict[str, Any]:
+    """Classify the round into 4 interpretable drift/regime profiles for lightweight routing."""
+    domain_auc = float((shift_info or {}).get("domain_auc", 0.5))
+    mean_abs_z = float(drift.get("mean_abs_z_shift", 0.0))
+    iw_triggered = bool((shift_info or {}).get("triggered", False))
+    parent_nasa = float((parent_eval.get("metrics") or {}).get("nasa_mean") or 0.0)
+    if round_index <= 1 or parent_bundle.is_plain_base_mlp:
+        regime = "COLD_START_R1"
+    elif tail_regressed or (dataset_key == "C" and parent_nasa >= 120_000.0):
+        regime = "TAIL_SPIKE_REGIME"
+    elif iw_triggered or new_entities_seen or domain_auc >= 0.65 or mean_abs_z >= 0.25:
+        regime = "COVARIATE_SHIFT"
+    else:
+        regime = "STABLE_ACCUMULATION"
+
+    # Strict anti-overfitting rule for Task B parent residual stacking:
+    # Block if parent already has residual layer(s) OR if train window did not materially grow on a new train sha.
+    parent_has_residual = any(c.is_residual for c in parent_bundle.components)
+    last_tr_rows = int(last_race.get("train_rows", 0) or 0)
+    curr_tr_rows = int(training.get("rows", 0) or 0)
+    train_sha_changed = bool(last_race) and training.get("sha256") != last_race.get("train_sha256")
+    allow_b_parent_residual = (
+        dataset_key == "B"
+        and round_index > 1
+        and not parent_bundle.is_plain_base_mlp
+        and not parent_has_residual
+        and train_sha_changed
+        and (
+            curr_tr_rows >= int(float(last_tr_rows) * 1.10)
+            or (bool(new_entities_seen) and curr_tr_rows >= int(float(last_tr_rows) * 1.05))
+        )
+    )
+    return {
+        "regime": regime,
+        "domain_auc": round(domain_auc, 4),
+        "mean_abs_z_shift": round(mean_abs_z, 4),
+        "iw_triggered": iw_triggered,
+        "tail_regressed": bool(tail_regressed),
+        "new_entities_seen": bool(new_entities_seen),
+        "tight_budget": bool(wall_limit <= 60.0 or race_budget <= 10.0),
+        "allow_b_parent_residual": allow_b_parent_residual,
+    }
+
+
 def _evaluate_and_refine_candidates(
     dataset,
     parent_bundle,
@@ -653,10 +714,15 @@ def _evaluate_and_refine_candidates(
     y_val,
     entity_count,
     group_keys=None,
+    pseudo_group_keys=None,
     allow_cond_nasa_tail=False,
+    allow_pareto_nasa_rescue=False,
 ):
     def _slack_allowed(family_name):
         return bool(allow_cond_nasa_tail) and "resid" not in str(family_name or "")
+
+    if group_keys is None and pseudo_group_keys is None and dataset in ("B", "C") and len(x_va) >= 64:
+        pseudo_group_keys = build_pseudo_group_keys(dataset, x_va, y_val, seed=SEED)
 
     evaluated = []
     seen_ids = set()
@@ -665,7 +731,13 @@ def _evaluate_and_refine_candidates(
         if cid in seen_ids:
             continue
         seen_ids.add(cid)
-        ev = compute_validation_metrics(dataset, cand["val_preds"], y_val, group_keys=group_keys)
+        ev = compute_validation_metrics(
+            dataset,
+            cand["val_preds"],
+            y_val,
+            group_keys=group_keys,
+            pseudo_group_keys=pseudo_group_keys,
+        )
         decision = v12_gate(
             dataset,
             parent_eval,
@@ -673,6 +745,7 @@ def _evaluate_and_refine_candidates(
             entity_count=entity_count,
             baseline_eval=baseline_eval,
             allow_nasa_tail_slack=_slack_allowed(cand.get("family")),
+            allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
         )
         evaluated.append({**cand, "eval": ev, "gate": decision})
 
@@ -725,7 +798,9 @@ def _evaluate_and_refine_candidates(
                 if cid in seen_ids:
                     continue
                 fast_preds = _clip_or_tiebreak_blend(dataset, alpha, cand_a["val_preds"], cand_b["val_preds"])
-                fast_ev = compute_validation_metrics(dataset, fast_preds, y_val, group_keys=group_keys)
+                fast_ev = compute_validation_metrics(
+                    dataset, fast_preds, y_val, group_keys=group_keys, pseudo_group_keys=pseudo_group_keys
+                )
                 fast_dec = v12_gate(
                     dataset,
                     parent_eval,
@@ -733,6 +808,7 @@ def _evaluate_and_refine_candidates(
                     entity_count=entity_count,
                     baseline_eval=baseline_eval,
                     allow_nasa_tail_slack=cross_slack,
+                    allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
                 )
                 if fast_dec["decision"] != "adopt_candidate":
                     continue
@@ -743,7 +819,9 @@ def _evaluate_and_refine_candidates(
                     continue
                 blended_cross = blend_bundles(cand_a["model_obj"], cand_b["model_obj"], alpha, candidate_id=cid)
                 cross_preds = predict_batch(blended_cross, x_va)
-                ev = compute_validation_metrics(dataset, cross_preds, y_val, group_keys=group_keys)
+                ev = compute_validation_metrics(
+                    dataset, cross_preds, y_val, group_keys=group_keys, pseudo_group_keys=pseudo_group_keys
+                )
                 decision = v12_gate(
                     dataset,
                     parent_eval,
@@ -751,6 +829,7 @@ def _evaluate_and_refine_candidates(
                     entity_count=entity_count,
                     baseline_eval=baseline_eval,
                     allow_nasa_tail_slack=cross_slack and ("resid" not in blended_cross.family),
+                    allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
                 )
                 if decision["decision"] != "adopt_candidate":
                     continue
@@ -780,7 +859,9 @@ def _evaluate_and_refine_candidates(
             if cid in seen_ids:
                 continue
             fast_preds = _clip_or_tiebreak_blend(dataset, alpha, base_cand["val_preds"], parent_preds)
-            fast_ev = compute_validation_metrics(dataset, fast_preds, y_val, group_keys=group_keys)
+            fast_ev = compute_validation_metrics(
+                dataset, fast_preds, y_val, group_keys=group_keys, pseudo_group_keys=pseudo_group_keys
+            )
             fast_decision = v12_gate(
                 dataset,
                 parent_eval,
@@ -788,6 +869,7 @@ def _evaluate_and_refine_candidates(
                 entity_count=entity_count,
                 baseline_eval=baseline_eval,
                 allow_nasa_tail_slack=cand_slack,
+                allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
             )
             if fast_decision["decision"] != "adopt_candidate":
                 continue
@@ -801,7 +883,9 @@ def _evaluate_and_refine_candidates(
             )
             # Re-verify actual post-normalization bundle predictions so component pruning cannot evade the gate.
             blend_preds = predict_batch(blended_bundle, x_va)
-            ev = compute_validation_metrics(dataset, blend_preds, y_val, group_keys=group_keys)
+            ev = compute_validation_metrics(
+                dataset, blend_preds, y_val, group_keys=group_keys, pseudo_group_keys=pseudo_group_keys
+            )
             decision = v12_gate(
                 dataset,
                 parent_eval,
@@ -809,6 +893,7 @@ def _evaluate_and_refine_candidates(
                 entity_count=entity_count,
                 baseline_eval=baseline_eval,
                 allow_nasa_tail_slack=cand_slack and ("resid" not in blended_bundle.family),
+                allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
             )
             if decision["decision"] != "adopt_candidate":
                 continue
@@ -949,16 +1034,32 @@ def train(rnd):
 
         baseline_bundle = _resolve_baseline_floor_bundle(rnd, root, parent_bundle, identity, state)
         va_groups = selection.get("group_keys")
+        va_pseudo_groups = (
+            build_pseudo_group_keys(rnd.dataset_key, x_va, y_va, seed=SEED)
+            if va_groups is None and rnd.dataset_key in ("B", "C") and len(x_va) >= 64
+            else None
+        )
         parent_preds = predict_batch(parent_bundle, x_va)
         parent_eval = compute_validation_metrics(
-            rnd.dataset_key, parent_preds, y_va, x_val=x_va, group_keys=va_groups, include_diagnostics=True
+            rnd.dataset_key,
+            parent_preds,
+            y_va,
+            x_val=x_va,
+            group_keys=va_groups,
+            pseudo_group_keys=va_pseudo_groups,
+            include_diagnostics=True,
         )
         if baseline_bundle is parent_bundle:
             baseline_eval = parent_eval
         else:
             baseline_preds = predict_batch(baseline_bundle, x_va)
             baseline_eval = compute_validation_metrics(
-                rnd.dataset_key, baseline_preds, y_va, group_keys=va_groups
+                rnd.dataset_key,
+                baseline_preds,
+                y_va,
+                x_val=x_va,
+                group_keys=va_groups,
+                pseudo_group_keys=va_pseudo_groups,
             )
 
         remaining_now = _remaining_wall(rnd, timestamp)
@@ -987,11 +1088,31 @@ def train(rnd):
         effective_race_budget, race_deadline_s, reserved_post_race = _compute_race_window(
             wall_limit, remaining_now, is_refresh_round
         )
+        if wall_limit <= 60.0 and training["rows"] > 50_000 and effective_race_budget > 7.8:
+            effective_race_budget = 7.8
+            race_deadline_s = min(race_deadline_s, time.monotonic() + effective_race_budget)
+
+        shift_info = None if skip_race else unlabeled_covariate_shift(x_tr, x_va, seed=SEED)
+        drift_profile = compute_drift_profile(
+            rnd.dataset_key,
+            rnd.round_index,
+            parent_bundle,
+            parent_eval,
+            last_race,
+            training,
+            drift,
+            shift_info,
+            new_entities_seen=new_entities_seen,
+            tail_regressed=tail_regressed,
+            wall_limit=wall_limit,
+            race_budget=effective_race_budget,
+        )
 
         allow_cond_tail_base = bool(last_race) and (
             training["sha256"] != last_race.get("train_sha256")
             or selection["sha256"] != last_race.get("validation_sha256")
         )
+        allow_pareto_rescue = (rnd.dataset_key == "C") and (allow_cond_tail_base or tail_regressed)
 
         race_telemetry: dict[str, Any] = {}
         t_race_start = time.monotonic()
@@ -1012,6 +1133,9 @@ def train(rnd):
                 deadline_s=race_deadline_s,
                 telemetry=race_telemetry,
                 seed=SEED,
+                phase1_config={"allow_b_parent_residual": drift_profile["allow_b_parent_residual"]},
+                shift_info=shift_info,
+                drift_regime=drift_profile["regime"],
             )
             evaluated = _evaluate_and_refine_candidates(
                 rnd.dataset_key,
@@ -1024,7 +1148,9 @@ def train(rnd):
                 y_va,
                 selection["entity_count"],
                 group_keys=va_groups,
+                pseudo_group_keys=va_pseudo_groups,
                 allow_cond_nasa_tail=allow_cond_tail_base,
+                allow_pareto_nasa_rescue=allow_pareto_rescue,
             )
         race_wall_s = round(time.monotonic() - t_race_start, 3)
 
@@ -1176,6 +1302,7 @@ def train(rnd):
                         "reserved_post_race_seconds": round(reserved_post_race, 2),
                         "time_to_first_hybrid_s": race_telemetry.get("time_to_first_hybrid_s"),
                         "truncated_stages": race_telemetry.get("truncated_stages", []),
+                        "drift_profile": drift_profile,
                         "parent_metrics": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
                         "top_rejections": top_rejections,
                         "fallback_used": choice["fallback_used"],
@@ -1203,7 +1330,12 @@ def train(rnd):
         reloaded_bundle = load_bundle(rnd.dataset_key, cand_dir, baseline_dir=BASELINE_ROOT)
         reloaded_preds = predict_batch(reloaded_bundle, x_va)
         cand_eval = compute_validation_metrics(
-            rnd.dataset_key, reloaded_preds, y_va, x_val=x_va, group_keys=va_groups
+            rnd.dataset_key,
+            reloaded_preds,
+            y_va,
+            x_val=x_va,
+            group_keys=va_groups,
+            pseudo_group_keys=va_pseudo_groups,
         )
         verified_gate = v12_gate(
             rnd.dataset_key,
@@ -1212,6 +1344,7 @@ def train(rnd):
             entity_count=selection["entity_count"],
             baseline_eval=baseline_eval,
             allow_nasa_tail_slack=allow_cond_tail_base and ("resid" not in reloaded_bundle.family),
+            allow_pareto_nasa_rescue=allow_pareto_rescue,
         )
         if not quota_probe and verified_gate["decision"] != "adopt_candidate":
             return _finish_iteration(
@@ -1355,7 +1488,17 @@ def train(rnd):
             )
 
         parent_primary = parent_eval["metrics"][metric]
-        host_gain = net_primary_gain(rnd.dataset_key, parent_primary, host_primary)
+        verified_reason = verified_gate["primary_reason"]
+        if rnd.dataset_key == "C" and verified_reason == "adopt_pareto_nasa_rescue":
+            pareto_tol = pareto_nasa_rescue_rmse_tol(float(parent_primary))
+            local_rmse = float(cand_eval["metrics"]["rmse"])
+            host_gain = (
+                primary_metric_valid("C", host_primary)
+                and float(host_primary) <= float(parent_primary) + pareto_tol + 1e-9
+                and abs(float(host_primary) - local_rmse) <= 1e-4
+            )
+        else:
+            host_gain = net_primary_gain(rnd.dataset_key, parent_primary, host_primary)
         host_floor_ok = meets_baseline_floor(
             rnd.dataset_key, {metric: host_primary}, baseline_eval["metrics"]
         )

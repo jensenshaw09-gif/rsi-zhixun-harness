@@ -38,6 +38,10 @@ B_CHANNEL_KEYS = (
     "spectral_rms",
 )
 _B_CHANNEL_KEY_SET = frozenset(B_CHANNEL_KEYS)
+# Scale-invariant / pure dimensionless & spectral shape indices in B_CHANNEL_KEYS:
+# crest_factor(3), dominant_freq(4), impulse_factor(5), kurtosis(6), margin_factor(7),
+# shape_factor(12), skewness(13), spectral_centroid(14), spectral_kurtosis(15)
+B_PURE_DIMLESS_IDX = (3, 4, 5, 6, 7, 12, 13, 14, 15)
 _FORBIDDEN_INPUTS = frozenset(
     {"truerul", "normalizedrul", "remainingusefullife", "rul", "totalsnapshots"}
 )
@@ -373,6 +377,26 @@ class TaskBFeatureTransformer:
         v_b3_b1 = np.log((np.abs(vert[:, 2:3]) + 1e-6) / (np.abs(vert[:, 0:1]) + 1e-6))
         return np.hstack((arr, diff, log_abs, log_ratio, h_ratio, v_ratio, h_b3_b1, v_b3_b1))
 
+    @staticmethod
+    def engineer_pure_dimless(x: np.ndarray) -> np.ndarray:
+        """52 scale-invariant morphological/ratio features (no absolute energy/amplitude terms)."""
+        arr = _validate_matrix(x, 34)
+        horiz = arr[:, :17]
+        vert = arr[:, 17:]
+        h_pure = horiz[:, B_PURE_DIMLESS_IDX]
+        v_pure = vert[:, B_PURE_DIMLESS_IDX]
+        diff_pure = h_pure - v_pure
+        log_ratio = np.log((np.abs(horiz) + 1e-6) / (np.abs(vert) + 1e-6))
+        h_bands = horiz[:, :3]
+        v_bands = vert[:, :3]
+        h_sum = np.maximum(np.sum(h_bands, axis=1, keepdims=True), 1e-8)
+        v_sum = np.maximum(np.sum(v_bands, axis=1, keepdims=True), 1e-8)
+        h_ratio = h_bands / h_sum
+        v_ratio = v_bands / v_sum
+        h_b3_b1 = np.log((np.abs(horiz[:, 2:3]) + 1e-6) / (np.abs(horiz[:, 0:1]) + 1e-6))
+        v_b3_b1 = np.log((np.abs(vert[:, 2:3]) + 1e-6) / (np.abs(vert[:, 0:1]) + 1e-6))
+        return np.hstack((h_pure, v_pure, diff_pure, log_ratio, h_ratio, v_ratio, h_b3_b1, v_b3_b1))
+
     def fit(self, x_train: np.ndarray) -> "TaskBFeatureTransformer":
         feats_v15 = self.engineer_v15(x_train)
         self.mean_, self.scale_ = _fit_mean_scale(feats_v15[:, :102])
@@ -398,6 +422,38 @@ class TaskBFeatureTransformer:
             raise ValueError("TaskBFeatureTransformer must be fitted before transform_v15_scaled")
         feats = self.engineer_v15(x)
         return np.clip((feats - self.v15_mean_) / self.v15_scale_, -self.clip_value, self.clip_value)
+
+    def transform_pure_dimless(self, x: np.ndarray) -> np.ndarray:
+        return self.engineer_pure_dimless(x)
+
+    @staticmethod
+    def transform_pure_dimless_list(row: list[float]) -> list[float]:
+        horiz = row[:17]
+        vert = row[17:]
+        h_pure = [horiz[i] for i in B_PURE_DIMLESS_IDX]
+        v_pure = [vert[i] for i in B_PURE_DIMLESS_IDX]
+        diff_pure = [h - v for h, v in zip(h_pure, v_pure)]
+        log_ratio = [math.log((abs(h) + 1e-6) / (abs(v) + 1e-6)) for h, v in zip(horiz, vert)]
+        h0, h1, h2 = row[0], row[1], row[2]
+        v0, v1, v2 = row[17], row[18], row[19]
+        h_sum = max(h0 + h1 + h2, 1e-8)
+        v_sum = max(v0 + v1 + v2, 1e-8)
+        h_b3_b1 = math.log((abs(h2) + 1e-6) / (abs(h0) + 1e-6))
+        v_b3_b1 = math.log((abs(v2) + 1e-6) / (abs(v0) + 1e-6))
+        return [
+            *h_pure,
+            *v_pure,
+            *diff_pure,
+            *log_ratio,
+            h0 / h_sum,
+            h1 / h_sum,
+            h2 / h_sum,
+            v0 / v_sum,
+            v1 / v_sum,
+            v2 / v_sum,
+            h_b3_b1,
+            v_b3_b1,
+        ]
 
     @staticmethod
     def transform_raw_list(row: list[float]) -> list[float]:
@@ -486,13 +542,17 @@ class TaskCFeatureTransformer:
         self.sensor_scale_: np.ndarray | None = None
         self.n_regimes_: int = 0
         self.regime_counts_: tuple[int, ...] = ()
+        self.manifold_mean_: np.ndarray | None = None
+        self.manifold_basis_: np.ndarray | None = None
+        self.manifold_sigma_: np.ndarray | None = None
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state.pop("_fast_cache", None)
+        state.pop("_fast_manifold_cache", None)
         return state
 
-    def fit(self, x_train: np.ndarray) -> "TaskCFeatureTransformer":
+    def fit(self, x_train: np.ndarray, y_train: np.ndarray | None = None) -> "TaskCFeatureTransformer":
         arr = _validate_matrix(x_train, 24)
         sensors = arr[:, :21]
         settings = arr[:, 21:]
@@ -546,7 +606,40 @@ class TaskCFeatureTransformer:
         self.sensor_scale_ = sensor_scale
         self.n_regimes_ = k
         self.regime_counts_ = tuple(counts)
+
+        # Fit compact rank-5 healthy-baseline implicit state manifold on regime-normalized sensors.
+        sensors_norm = np.clip((sensors - sensor_mean[routes]) / sensor_scale[routes], -self.clip_value, self.clip_value)
+        y_arr = np.asarray(y_train, dtype=np.float64) if y_train is not None else None
+        if y_arr is not None and len(y_arr) == len(arr) and len(arr) >= 20 and np.isfinite(y_arr).all():
+            q70 = float(np.quantile(y_arr, 0.70))
+            healthy_mask = y_arr >= q70
+            healthy_z = sensors_norm[healthy_mask] if int(np.sum(healthy_mask)) >= 20 else sensors_norm
+        else:
+            healthy_z = sensors_norm
+        m_mean = healthy_z.mean(axis=0)
+        z_c = healthy_z - m_mean
+        cov = (z_c.T @ z_c) / float(max(1, len(z_c) - 1))
+        cov = 0.5 * (cov + cov.T)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        order_ev = np.argsort(eigvals)[::-1]
+        eigvals = np.maximum(eigvals[order_ev], 0.0)
+        eigvecs = eigvecs[:, order_ev]
+        basis = eigvecs[:, :5].copy()
+        if basis.shape[1] < 5:
+            basis = np.hstack((basis, np.zeros((21, 5 - basis.shape[1]), dtype=np.float64)))
+        for col in range(5):
+            idx_max = int(np.argmax(np.abs(basis[:, col])))
+            if basis[idx_max, col] < 0.0:
+                basis[:, col] *= -1.0
+        sigma = np.sqrt(eigvals[:5])
+        if len(sigma) < 5:
+            sigma = np.pad(sigma, (0, 5 - len(sigma)), constant_values=0.1)
+        self.manifold_mean_ = m_mean
+        self.manifold_basis_ = basis
+        self.manifold_sigma_ = np.maximum(sigma, 0.1)
+
         self.__dict__.pop("_fast_cache", None)
+        self.__dict__.pop("_fast_manifold_cache", None)
         return self
 
     @staticmethod
@@ -556,7 +649,7 @@ class TaskCFeatureTransformer:
         diff = s_scaled[:, None, :] - centers[None, :, :]
         return np.argmin(np.sum(diff * diff, axis=2), axis=1)
 
-    def _normalized_parts(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _normalized_parts_with_dist(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if (
             self.setting_mean_ is None
             or self.setting_scale_ is None
@@ -567,10 +660,22 @@ class TaskCFeatureTransformer:
             raise ValueError("TaskCFeatureTransformer must be fitted before transform")
         arr = _validate_matrix(x, 24)
         s_scaled = (arr[:, 21:] - self.setting_mean_) / self.setting_scale_
-        routes = self._route_scaled(s_scaled, self.centers_)
+        diff = s_scaled[:, None, :] - self.centers_[None, :, :]
+        dist_sq = np.sum(diff * diff, axis=2)
+        if len(self.centers_) == 1:
+            routes = np.zeros(len(s_scaled), dtype=np.int64)
+            d_regime = np.sqrt(dist_sq[:, 0])
+        else:
+            routes = np.argmin(dist_sq, axis=1)
+            d_regime = np.sqrt(np.min(dist_sq, axis=1))
+        d_regime = np.clip(d_regime, 0.0, 30.0)[:, None]
         sensors_norm = (arr[:, :21] - self.sensor_mean_[routes]) / self.sensor_scale_[routes]
         sensors_norm = np.clip(sensors_norm, -self.clip_value, self.clip_value)
         s_clipped = np.clip(s_scaled, -self.clip_value, self.clip_value)
+        return sensors_norm, s_clipped, d_regime
+
+    def _normalized_parts(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        sensors_norm, s_clipped, _ = self._normalized_parts_with_dist(x)
         return sensors_norm, s_clipped
 
     @staticmethod
@@ -581,6 +686,28 @@ class TaskCFeatureTransformer:
         max_abs = np.max(abs_s, axis=1, keepdims=True)
         s_mean = np.mean(sensors_norm, axis=1, keepdims=True)
         return np.hstack((l2_norm, top3_abs_mean, max_abs, s_mean))
+
+    def _manifold_features(self, sensors_norm: np.ndarray, d_regime: np.ndarray) -> np.ndarray:
+        m_mean = getattr(self, "manifold_mean_", None)
+        basis = getattr(self, "manifold_basis_", None)
+        sigma = getattr(self, "manifold_sigma_", None)
+        if m_mean is None or basis is None or sigma is None:
+            return np.zeros((len(sensors_norm), 7), dtype=np.float64)
+        z_c = sensors_norm - m_mean
+        t5 = z_c @ basis
+        t123 = np.clip(t5[:, :3], -30.0, 30.0)
+        recon_err = z_c - (t5 @ basis.T)
+        spe_l2 = np.clip(np.sqrt(np.sum(recon_err * recon_err, axis=1, keepdims=True)), 0.0, 50.0)
+        spe_max = np.clip(np.max(np.abs(recon_err), axis=1, keepdims=True), 0.0, 30.0)
+        scaled_t = t5 / sigma
+        hotelling_t2 = np.clip(np.sum(scaled_t * scaled_t, axis=1, keepdims=True), 0.0, 500.0)
+        return np.hstack((t123, spe_l2, spe_max, hotelling_t2, d_regime))
+
+    def manifold_signals(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return 1D (spe_l2, d_regime) arrays for piecewise risk calibration."""
+        sensors_norm, _, d_regime = self._normalized_parts_with_dist(x)
+        mf = self._manifold_features(sensors_norm, d_regime)
+        return mf[:, 3].copy(), mf[:, 6].copy()
 
     def transform_hgb(self, x: np.ndarray) -> np.ndarray:
         """24 regime-normalized features: [sensors_norm(21), settings_scaled(3)]."""
@@ -610,7 +737,30 @@ class TaskCFeatureTransformer:
         x_quad = np.hstack((sensors_norm, sensors_norm * sensors_norm, s_clipped, hi))
         return x_hgb, x_quad
 
-    def _fast_one_parts(self, row: list[float]) -> tuple[list[float], list[float]]:
+    def transform_hgb_manifold(self, x: np.ndarray) -> np.ndarray:
+        """35 regime-normalized + HI + 7-dim implicit state manifold features for HGB."""
+        sensors_norm, s_clipped, d_regime = self._normalized_parts_with_dist(x)
+        hi = self._health_indicators(sensors_norm)
+        mf = self._manifold_features(sensors_norm, d_regime)
+        return np.hstack((sensors_norm, s_clipped, hi, mf))
+
+    def transform_quad_manifold(self, x: np.ndarray) -> np.ndarray:
+        """56 regime-normalized quadratic + HI + 7-dim implicit state manifold features for Ridge."""
+        sensors_norm, s_clipped, d_regime = self._normalized_parts_with_dist(x)
+        hi = self._health_indicators(sensors_norm)
+        mf = self._manifold_features(sensors_norm, d_regime)
+        return np.hstack((sensors_norm, sensors_norm * sensors_norm, s_clipped, hi, mf))
+
+    def transform_hgb_and_quad_manifold(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Compute both 35-dim HGB and 56-dim Ridge manifold matrices in a single pass."""
+        sensors_norm, s_clipped, d_regime = self._normalized_parts_with_dist(x)
+        hi = self._health_indicators(sensors_norm)
+        mf = self._manifold_features(sensors_norm, d_regime)
+        x_hgb = np.hstack((sensors_norm, s_clipped, hi, mf))
+        x_quad = np.hstack((sensors_norm, sensors_norm * sensors_norm, s_clipped, hi, mf))
+        return x_hgb, x_quad
+
+    def _fast_one_parts_with_dist(self, row: list[float]) -> tuple[list[float], list[float], float]:
         if (
             self.setting_mean_ is None
             or self.setting_scale_ is None
@@ -637,7 +787,13 @@ class TaskCFeatureTransformer:
         s2 = (row[23] - s_mean[2]) / s_scale[2]
 
         best_r = 0
-        if len(centers) > 1:
+        if len(centers) == 1:
+            c = centers[0]
+            d0 = s0 - c[0]
+            d1 = s1 - c[1]
+            d2 = s2 - c[2]
+            best_d = d0 * d0 + d1 * d1 + d2 * d2
+        else:
             best_d = math.inf
             for r_idx, c in enumerate(centers):
                 d0 = s0 - c[0]
@@ -647,6 +803,9 @@ class TaskCFeatureTransformer:
                 if dist < best_d:
                     best_d = dist
                     best_r = r_idx
+        d_regime = math.sqrt(best_d)
+        if d_regime > 30.0:
+            d_regime = 30.0
 
         m_row = sen_means[best_r]
         s_row = sen_scales[best_r]
@@ -666,6 +825,10 @@ class TaskCFeatureTransformer:
             elif v < lo:
                 v = lo
             s_clipped.append(v)
+        return sensors_norm, s_clipped, d_regime
+
+    def _fast_one_parts(self, row: list[float]) -> tuple[list[float], list[float]]:
+        sensors_norm, s_clipped, _ = self._fast_one_parts_with_dist(row)
         return sensors_norm, s_clipped
 
     @staticmethod
@@ -685,6 +848,51 @@ class TaskCFeatureTransformer:
         s_mean = s_sum / n
         return l2_norm, top3_abs_mean, max_abs, s_mean
 
+    def _manifold_features_list(self, sensors_norm: list[float], d_regime: float) -> list[float]:
+        m_mean = getattr(self, "manifold_mean_", None)
+        basis = getattr(self, "manifold_basis_", None)
+        sigma = getattr(self, "manifold_sigma_", None)
+        if m_mean is None or basis is None or sigma is None:
+            return [0.0] * 7
+        cache = getattr(self, "_fast_manifold_cache", None)
+        if cache is None:
+            # basis is (21, 5); store cols (5, 21) and rows (21, 5) as plain Python lists
+            cols = [[float(basis[i, k]) for i in range(21)] for k in range(5)]
+            rows = [[float(basis[i, k]) for k in range(5)] for i in range(21)]
+            cache = (m_mean.tolist(), cols, rows, sigma.tolist())
+            self._fast_manifold_cache = cache
+        mean_list, basis_cols, basis_rows, sig_list = cache
+        z_c = [sensors_norm[i] - mean_list[i] for i in range(21)]
+        t5 = [sum(z_c[i] * col[i] for i in range(21)) for col in basis_cols]
+        t123 = [30.0 if v > 30.0 else (-30.0 if v < -30.0 else v) for v in t5[:3]]
+        sq_err = 0.0
+        max_err = 0.0
+        for i in range(21):
+            brow = basis_rows[i]
+            rec_i = brow[0] * t5[0] + brow[1] * t5[1] + brow[2] * t5[2] + brow[3] * t5[3] + brow[4] * t5[4]
+            e = z_c[i] - rec_i
+            sq_err += e * e
+            ae = -e if e < 0.0 else e
+            if ae > max_err:
+                max_err = ae
+        spe_l2 = math.sqrt(sq_err)
+        if spe_l2 > 50.0:
+            spe_l2 = 50.0
+        if max_err > 30.0:
+            max_err = 30.0
+        t2 = 0.0
+        for k in range(5):
+            r = t5[k] / sig_list[k]
+            t2 += r * r
+        if t2 > 500.0:
+            t2 = 500.0
+        return [*t123, spe_l2, max_err, t2, d_regime]
+
+    def manifold_signals_list(self, row: list[float]) -> tuple[float, float]:
+        sensors_norm, _, d_regime = self._fast_one_parts_with_dist(row)
+        mf = self._manifold_features_list(sensors_norm, d_regime)
+        return mf[3], mf[6]
+
     def transform_hgb_list(self, row: list[float]) -> list[float]:
         sensors_norm, s_clipped = self._fast_one_parts(row)
         return [*sensors_norm, *s_clipped]
@@ -700,6 +908,18 @@ class TaskCFeatureTransformer:
     def transform_quad_hi_list(self, row: list[float]) -> list[float]:
         sensors_norm, s_clipped = self._fast_one_parts(row)
         return [*sensors_norm, *(v * v for v in sensors_norm), *s_clipped, *self._health_indicators_list(sensors_norm)]
+
+    def transform_hgb_manifold_list(self, row: list[float]) -> list[float]:
+        sensors_norm, s_clipped, d_regime = self._fast_one_parts_with_dist(row)
+        hi = self._health_indicators_list(sensors_norm)
+        mf = self._manifold_features_list(sensors_norm, d_regime)
+        return [*sensors_norm, *s_clipped, *hi, *mf]
+
+    def transform_quad_manifold_list(self, row: list[float]) -> list[float]:
+        sensors_norm, s_clipped, d_regime = self._fast_one_parts_with_dist(row)
+        hi = self._health_indicators_list(sensors_norm)
+        mf = self._manifold_features_list(sensors_norm, d_regime)
+        return [*sensors_norm, *(v * v for v in sensors_norm), *s_clipped, *hi, *mf]
 
 
 def feature_drift_summary(x_train: np.ndarray, x_val: np.ndarray) -> dict[str, Any]:
@@ -720,3 +940,172 @@ def feature_drift_summary(x_train: np.ndarray, x_val: np.ndarray) -> dict[str, A
             {"index": int(i), "abs_z_shift": round(float(z_shift[i]), 4)} for i in top_idx
         ],
     }
+
+
+def unlabeled_covariate_shift(
+    x_train: np.ndarray,
+    x_val: np.ndarray,
+    *,
+    seed: int = 42,
+    max_dom_rows: int = 2048,
+    auc_threshold: float = 0.65,
+    z_threshold: float = 0.25,
+    clip_bounds: tuple[float, float] = (0.25, 4.0),
+) -> dict[str, Any]:
+    """Estimate unlabeled covariate shift (domain_auc) and bounded density-ratio weights (zero y_val leakage)."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import roc_auc_score
+    from sklearn.model_selection import StratifiedKFold
+
+    x_tr = np.asarray(x_train, dtype=np.float64)
+    x_va = np.asarray(x_val, dtype=np.float64)
+    if x_tr.ndim != 2 or x_va.ndim != 2 or x_tr.shape[1] != x_va.shape[1] or not len(x_tr) or not len(x_va):
+        raise ValueError("incompatible train/val matrices for covariate shift estimation")
+
+    mean_tr, scale_tr = _fit_mean_scale(x_tr)
+    mean_abs_z = float(np.mean(np.abs(x_va.mean(axis=0) - mean_tr) / scale_tr))
+    if len(x_tr) < 20 or len(x_va) < 15:
+        return {
+            "domain_auc": 0.5,
+            "mean_abs_z_shift": round(mean_abs_z, 4),
+            "triggered": bool(mean_abs_z >= z_threshold),
+            "weights": None,
+        }
+
+    tr_idx = (
+        np.linspace(0, len(x_tr) - 1, max_dom_rows, dtype=np.int64)
+        if len(x_tr) > max_dom_rows
+        else np.arange(len(x_tr), dtype=np.int64)
+    )
+    va_idx = (
+        np.linspace(0, len(x_va) - 1, max_dom_rows, dtype=np.int64)
+        if len(x_va) > max_dom_rows
+        else np.arange(len(x_va), dtype=np.int64)
+    )
+    x_dom_raw = np.vstack((x_tr[tr_idx], x_va[va_idx]))
+    y_dom = np.concatenate((np.zeros(len(tr_idx), dtype=np.int64), np.ones(len(va_idx), dtype=np.int64)))
+    dom_mean, dom_scale = _fit_mean_scale(x_dom_raw)
+    x_dom = np.clip((x_dom_raw - dom_mean) / dom_scale, -10.0, 10.0)
+
+    n_splits = min(3, int(min(len(tr_idx), len(va_idx))))
+    if n_splits >= 2:
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        oof_p = np.full(len(y_dom), 0.5, dtype=np.float64)
+        for fold_tr, fold_va in skf.split(x_dom, y_dom):
+            clf = LogisticRegression(C=0.1, max_iter=120, solver="lbfgs", random_state=seed)
+            clf.fit(x_dom[fold_tr], y_dom[fold_tr])
+            oof_p[fold_va] = clf.predict_proba(x_dom[fold_va])[:, 1]
+        try:
+            domain_auc = float(roc_auc_score(y_dom, oof_p))
+        except ValueError:
+            domain_auc = 0.5
+    else:
+        domain_auc = 0.5
+
+    triggered = (domain_auc >= auc_threshold) or (mean_abs_z >= z_threshold)
+    if not triggered:
+        return {
+            "domain_auc": round(domain_auc, 4),
+            "mean_abs_z_shift": round(mean_abs_z, 4),
+            "triggered": False,
+            "weights": None,
+        }
+
+    clf_full = LogisticRegression(C=0.1, max_iter=150, solver="lbfgs", random_state=seed)
+    clf_full.fit(x_dom, y_dom)
+    x_tr_s = np.clip((x_tr - dom_mean) / dom_scale, -10.0, 10.0)
+    p_va = np.clip(clf_full.predict_proba(x_tr_s)[:, 1], 1e-4, 1.0 - 1e-4)
+    prior_ratio = float(len(tr_idx)) / float(max(1, len(va_idx)))
+    raw_ratio = (p_va / (1.0 - p_va)) * prior_ratio
+    lo_b, hi_b = float(clip_bounds[0]), float(clip_bounds[1])
+    weights = np.clip(raw_ratio, lo_b, hi_b)
+    w_mean = float(np.mean(weights))
+    if w_mean > 0.0 and math.isfinite(w_mean):
+        weights = weights / w_mean
+    else:
+        weights = np.ones(len(x_tr), dtype=np.float64)
+    return {
+        "domain_auc": round(domain_auc, 4),
+        "mean_abs_z_shift": round(mean_abs_z, 4),
+        "triggered": True,
+        "weights": weights,
+    }
+
+
+def build_pseudo_group_keys(
+    task_id: str,
+    x_val: np.ndarray,
+    y_val: np.ndarray | None = None,
+    *,
+    seed: int = 42,
+    min_group_rows: int = 12,
+) -> list[str] | None:
+    """Build deterministic metadata-free validation pseudo-groups for ungrouped B/C subgroup gating."""
+    if task_id not in ("B", "C"):
+        return None
+    x_arr = np.asarray(x_val, dtype=np.float64)
+    n = len(x_arr)
+    if x_arr.ndim != 2 or n < max(30, min_group_rows * 2):
+        return None
+
+    if task_id == "C":
+        if x_arr.shape[1] != 24 or not np.isfinite(x_arr).all():
+            return None
+        settings_key = np.round(x_arr[:, 21:], 0)
+        _, reg_inv = np.unique(settings_key, axis=0, return_inverse=True)
+        if y_val is not None and len(y_val) == n:
+            y_arr = np.asarray(y_val, dtype=np.float64)
+            is_low = (y_arr < 105.0).astype(np.int64)
+            raw_keys = [f"c_r{int(r)}_l{int(l)}" for r, l in zip(reg_inv.tolist(), is_low.tolist(), strict=True)]
+        else:
+            raw_keys = [f"c_r{int(r)}" for r in reg_inv.tolist()]
+        counts: dict[str, int] = {}
+        for k in raw_keys:
+            counts[k] = counts.get(k, 0) + 1
+        keys = [k if counts[k] >= min_group_rows else "c_other" for k in raw_keys]
+        valid_counts: dict[str, int] = {}
+        for k in keys:
+            valid_counts[k] = valid_counts.get(k, 0) + 1
+        if valid_counts.get("c_other", 0) < min_group_rows and "c_other" in valid_counts:
+            largest = max((k for k in valid_counts if k != "c_other"), key=lambda k: valid_counts[k], default=None)
+            if largest is not None:
+                keys = [largest if k == "c_other" else k for k in keys]
+                valid_counts[largest] += valid_counts.pop("c_other")
+        if sum(1 for c in valid_counts.values() if c >= min_group_rows) >= 2:
+            return keys
+        if y_val is not None and len(y_val) == n:
+            y_arr = np.asarray(y_val, dtype=np.float64)
+            q33, q67 = float(np.quantile(y_arr, 1.0 / 3.0)), float(np.quantile(y_arr, 2.0 / 3.0))
+            if q67 > q33:
+                q_keys = [
+                    "c_q0" if v <= q33 else ("c_q1" if v <= q67 else "c_q2")
+                    for v in y_arr.tolist()
+                ]
+                q_cnts = {k: q_keys.count(k) for k in set(q_keys)}
+                if sum(1 for c in q_cnts.values() if c >= min_group_rows) >= 2:
+                    return q_keys
+        return None
+
+    # Task B: cluster pure dimensionless morphological features deterministically (no meta)
+    if x_arr.shape[1] != 34 or not np.isfinite(x_arr).all():
+        return None
+    feats = TaskBFeatureTransformer.engineer_pure_dimless(x_arr)
+    f_mean, f_scale = _fit_mean_scale(feats)
+    feats_s = np.clip((feats - f_mean) / f_scale, -10.0, 10.0)
+    n_clusters = 3 if n >= 90 else 2
+    if n > 8192:
+        fit_idx = np.linspace(0, n - 1, 8192, dtype=np.int64)
+        km = KMeans(n_clusters=n_clusters, n_init=3, max_iter=80, random_state=seed).fit(feats_s[fit_idx])
+    else:
+        km = KMeans(n_clusters=n_clusters, n_init=3, max_iter=80, random_state=seed).fit(feats_s)
+    centers = km.cluster_centers_
+    order = np.argsort(centers[:, 0])
+    remap = np.empty(n_clusters, dtype=np.int64)
+    for new_id, old_id in enumerate(order):
+        remap[old_id] = new_id
+    labels = remap[km.predict(feats_s)]
+    cnts = np.bincount(labels, minlength=n_clusters)
+    if int(np.sum(cnts >= min_group_rows)) < 2:
+        return None
+    largest = int(np.argmax(cnts))
+    return [f"b_pg{int(lbl if cnts[lbl] >= min_group_rows else largest)}" for lbl in labels.tolist()]
