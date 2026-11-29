@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import re
 import sys
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 from sklearn.cluster import KMeans
@@ -42,6 +42,12 @@ _B_CHANNEL_KEY_SET = frozenset(B_CHANNEL_KEYS)
 # crest_factor(3), dominant_freq(4), impulse_factor(5), kurtosis(6), margin_factor(7),
 # shape_factor(12), skewness(13), spectral_centroid(14), spectral_kurtosis(15)
 B_PURE_DIMLESS_IDX = (3, 4, 5, 6, 7, 12, 13, 14, 15)
+B_PURE_DIMLESS_IN_V15_IDX = (
+    B_PURE_DIMLESS_IDX
+    + tuple(17 + i for i in B_PURE_DIMLESS_IDX)
+    + tuple(34 + i for i in B_PURE_DIMLESS_IDX)
+    + tuple(range(85, 110))
+)
 _FORBIDDEN_INPUTS = frozenset(
     {"truerul", "normalizedrul", "remainingusefullife", "rul", "totalsnapshots"}
 )
@@ -235,7 +241,7 @@ class TaskAFeatureTransformer:
 
     def __init__(self, clip_value: float = 15.0, mode: str = "signed_log") -> None:
         mode_str = str(mode)
-        if mode_str not in ("signed_log", "sensor_z"):
+        if mode_str not in ("signed_log", "sensor_z", "dual_space"):
             raise ValueError(f"unsupported TaskAFeatureTransformer mode: {mode!r}")
         self.clip_value = float(clip_value)
         self.mode = mode_str
@@ -262,8 +268,11 @@ class TaskAFeatureTransformer:
         return TaskAFeatureTransformer.signed_log(arr)
 
     def _base_transform(self, x: np.ndarray) -> np.ndarray:
-        if getattr(self, "mode", "signed_log") == "sensor_z":
+        mode = getattr(self, "mode", "signed_log")
+        if mode == "sensor_z":
             return self.sensor_z(x)
+        if mode == "dual_space":
+            return np.hstack((self.signed_log(x), self.sensor_z(x)))
         return self.signed_log(x)
 
     def fit(self, x_train: np.ndarray) -> "TaskAFeatureTransformer":
@@ -289,8 +298,8 @@ class TaskAFeatureTransformer:
             cache = (mode, self.mean_.tolist(), self.scale_.tolist(), self.clip_value, -self.clip_value)
             self._fast_cache = cache
         cached_mode, means, scales, hi, lo = cache
-        if cached_mode == "sensor_z" and len(row) == 128:
-            base: list[float] = []
+        if cached_mode in ("sensor_z", "dual_space") and len(row) == 128:
+            z_base: list[float] = []
             for g in range(16):
                 offset = g * 8
                 c0, c1, c2, c3, c4, c5, c6, c7 = row[offset : offset + 8]
@@ -307,10 +316,33 @@ class TaskAFeatureTransformer:
                     math.sqrt((d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7) / 8.0)
                     + 1e-6
                 )
-                base.extend(
+                z_base.extend(
                     (d0 / denom, d1 / denom, d2 / denom, d3 / denom, d4 / denom, d5 / denom, d6 / denom, d7 / denom)
                 )
+            if cached_mode == "dual_space":
+                sl_base: list[float] = []
+                for x in row:
+                    sx = math.log1p(abs(x))
+                    sl_base.append(-sx if x < 0.0 else sx)
+                base = sl_base + z_base
+            else:
+                base = z_base
             out: list[float] = []
+            for sx, m, s in zip(base, means, scales):
+                v = (sx - m) / s
+                if v > hi:
+                    v = hi
+                elif v < lo:
+                    v = lo
+                out.append(v)
+            return out
+        if cached_mode == "dual_space":
+            sl_base: list[float] = []
+            for x in row:
+                sx = math.log1p(abs(x))
+                sl_base.append(-sx if x < 0.0 else sx)
+            base = sl_base + sl_base
+            out = []
             for sx, m, s in zip(base, means, scales):
                 v = (sx - m) / s
                 if v > hi:
@@ -942,6 +974,15 @@ def feature_drift_summary(x_train: np.ndarray, x_val: np.ndarray) -> dict[str, A
     }
 
 
+def task_a_aligned_shift_transform(
+    x_train: np.ndarray,
+    x_val: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit signed_log alignment strictly on x_train for Task A covariate shift estimation."""
+    tf = TaskAFeatureTransformer(mode="signed_log").fit(x_train)
+    return tf.transform(x_train), tf.transform(x_val)
+
+
 def unlabeled_covariate_shift(
     x_train: np.ndarray,
     x_val: np.ndarray,
@@ -951,6 +992,7 @@ def unlabeled_covariate_shift(
     auc_threshold: float = 0.65,
     z_threshold: float = 0.25,
     clip_bounds: tuple[float, float] = (0.25, 4.0),
+    transform_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> dict[str, Any]:
     """Estimate unlabeled covariate shift (domain_auc) and bounded density-ratio weights (zero y_val leakage)."""
     from sklearn.linear_model import LogisticRegression
@@ -961,6 +1003,10 @@ def unlabeled_covariate_shift(
     x_va = np.asarray(x_val, dtype=np.float64)
     if x_tr.ndim != 2 or x_va.ndim != 2 or x_tr.shape[1] != x_va.shape[1] or not len(x_tr) or not len(x_va):
         raise ValueError("incompatible train/val matrices for covariate shift estimation")
+    if transform_fn is not None:
+        x_tr, x_va = transform_fn(x_tr, x_va)
+        x_tr = np.asarray(x_tr, dtype=np.float64)
+        x_va = np.asarray(x_va, dtype=np.float64)
 
     mean_tr, scale_tr = _fit_mean_scale(x_tr)
     mean_abs_z = float(np.mean(np.abs(x_va.mean(axis=0) - mean_tr) / scale_tr))
@@ -1029,6 +1075,109 @@ def unlabeled_covariate_shift(
         "mean_abs_z_shift": round(mean_abs_z, 4),
         "triggered": True,
         "weights": weights,
+    }
+
+
+def train_only_chronological_shift(
+    x_train: np.ndarray,
+    *,
+    seed: int = 42,
+    late_fraction: float = 0.30,
+    max_dom_rows: int = 2048,
+    auc_threshold: float = 0.60,
+    z_threshold: float = 0.20,
+    clip_bounds: tuple[float, float] = (0.35, 3.0),
+    transform_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
+) -> dict[str, Any]:
+    """Estimate temporal covariate shift strictly within x_train (early vs late split, zero x_val/y_val)."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import roc_auc_score
+    from sklearn.model_selection import StratifiedKFold
+
+    x_tr = np.asarray(x_train, dtype=np.float64)
+    if x_tr.ndim != 2 or not len(x_tr):
+        raise ValueError("x_train must be a non-empty 2D matrix")
+    n = len(x_tr)
+    split_idx = int(round(n * (1.0 - float(late_fraction))))
+    if n < 50 or split_idx < 20 or (n - split_idx) < 15:
+        return {
+            "domain_auc": 0.5,
+            "mean_abs_z_shift": 0.0,
+            "triggered": False,
+            "weights": None,
+            "source": "train_only_chronological",
+        }
+
+    if transform_fn is not None:
+        x_tr_t, _ = transform_fn(x_tr, x_tr[:1])
+        x_tr_t = np.asarray(x_tr_t, dtype=np.float64)
+    else:
+        x_tr_t = x_tr
+
+    x_early = x_tr_t[:split_idx]
+    x_late = x_tr_t[split_idx:]
+    mean_early, scale_early = _fit_mean_scale(x_early)
+    mean_abs_z = float(np.mean(np.abs(x_late.mean(axis=0) - mean_early) / scale_early))
+
+    early_idx = (
+        np.linspace(0, len(x_early) - 1, max_dom_rows, dtype=np.int64)
+        if len(x_early) > max_dom_rows
+        else np.arange(len(x_early), dtype=np.int64)
+    )
+    late_idx = (
+        np.linspace(0, len(x_late) - 1, max_dom_rows, dtype=np.int64)
+        if len(x_late) > max_dom_rows
+        else np.arange(len(x_late), dtype=np.int64)
+    )
+    x_dom_raw = np.vstack((x_early[early_idx], x_late[late_idx]))
+    y_dom = np.concatenate((np.zeros(len(early_idx), dtype=np.int64), np.ones(len(late_idx), dtype=np.int64)))
+    dom_mean, dom_scale = _fit_mean_scale(x_tr_t)
+    x_dom = np.clip((x_dom_raw - dom_mean) / dom_scale, -10.0, 10.0)
+
+    n_splits = min(3, int(min(len(early_idx), len(late_idx))))
+    if n_splits >= 2:
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        oof_p = np.full(len(y_dom), 0.5, dtype=np.float64)
+        for fold_tr, fold_va in skf.split(x_dom, y_dom):
+            clf = LogisticRegression(C=0.1, max_iter=120, solver="lbfgs", random_state=seed)
+            clf.fit(x_dom[fold_tr], y_dom[fold_tr])
+            oof_p[fold_va] = clf.predict_proba(x_dom[fold_va])[:, 1]
+        try:
+            domain_auc = float(roc_auc_score(y_dom, oof_p))
+        except ValueError:
+            domain_auc = 0.5
+    else:
+        domain_auc = 0.5
+
+    triggered = (domain_auc >= auc_threshold) or (mean_abs_z >= z_threshold)
+    if not triggered:
+        return {
+            "domain_auc": round(domain_auc, 4),
+            "mean_abs_z_shift": round(mean_abs_z, 4),
+            "triggered": False,
+            "weights": None,
+            "source": "train_only_chronological",
+        }
+
+    clf_full = LogisticRegression(C=0.1, max_iter=150, solver="lbfgs", random_state=seed)
+    clf_full.fit(x_dom, y_dom)
+    x_tr_s = np.clip((x_tr_t - dom_mean) / dom_scale, -10.0, 10.0)
+    p_late = np.clip(clf_full.predict_proba(x_tr_s)[:, 1], 1e-4, 1.0 - 1e-4)
+    prior_ratio = float(len(early_idx)) / float(max(1, len(late_idx)))
+    raw_ratio = (p_late / (1.0 - p_late)) * prior_ratio
+    lo_b, hi_b = float(clip_bounds[0]), float(clip_bounds[1])
+    weights = np.clip(raw_ratio, lo_b, hi_b)
+    w_mean = float(np.mean(weights))
+    if w_mean > 0.0 and math.isfinite(w_mean):
+        weights = weights / w_mean
+    else:
+        weights = np.ones(n, dtype=np.float64)
+    return {
+        "domain_auc": round(domain_auc, 4),
+        "mean_abs_z_shift": round(mean_abs_z, 4),
+        "triggered": True,
+        "weights": weights,
+        "source": "train_only_chronological",
     }
 
 

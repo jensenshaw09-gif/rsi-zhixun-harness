@@ -113,29 +113,42 @@ def _extract_json_object(text):
         return json.loads(text[start : end + 1], object_pairs_hook=_unique_pairs)
 
 
-def parse_candidate_choice_with_fallback(text, allowed_ids, evidence_refs, *, fallback_id="keep"):
-    """Parse 27B single-RPC candidate selection JSON with deterministic fallback."""
+def parse_candidate_choice_with_fallback(
+    text,
+    allowed_ids,
+    evidence_refs,
+    *,
+    fallback_id="keep",
+    strict_keep_on_error=False,
+):
+    """Parse 27B single-RPC candidate selection JSON without silent evidence backfill.
+
+    Preserves the model's raw `evidence_refs` without silently backfilling missing/invalid refs.
+    When `strict_keep_on_error=True` (or `fallback_id == "keep"`), any unparseable or invalid
+    model reply explicitly resolves to `"keep"` with `fallback_used=True` and `parse_status` recorded.
+    """
     allowed_set = set(allowed_ids)
     refs_list = list(evidence_refs)
+    effective_fallback = "keep" if (strict_keep_on_error or fallback_id == "keep" or fallback_id not in allowed_set) else fallback_id
     default_hypothesis = (
-        f"Deterministic fallback to best locally gated candidate {fallback_id}."
-        if fallback_id != "keep"
-        else "No locally raced candidate improved over parent with protections; keep parent."
+        f"Deterministic fallback to best locally gated candidate {effective_fallback}."
+        if effective_fallback != "keep"
+        else "No valid candidate selection parsed from model reply; keep parent."
     )
     default_expected = "Host evaluation confirms net primary gain while preserving protections."
 
+    raw_refs_seen = []
     try:
         reply = _extract_json_object(text)
         if not isinstance(reply, dict):
             raise ValueError("reply must be a JSON object")
+        raw_refs_val = reply.get("evidence_refs", [])
+        if isinstance(raw_refs_val, list):
+            raw_refs_seen = [r for r in raw_refs_val if isinstance(r, str)]
+        valid_refs = [r for r in dict.fromkeys(raw_refs_seen) if r in refs_list]
         cid = reply.get("candidate_id")
         if not isinstance(cid, str) or (cid != "keep" and cid not in allowed_set):
             raise ValueError("invalid candidate_id")
-        raw_refs = reply.get("evidence_refs", [])
-        if not isinstance(raw_refs, list) or any(not isinstance(r, str) for r in raw_refs):
-            refs = refs_list
-        else:
-            refs = [r for r in dict.fromkeys(raw_refs) if r in refs_list] or refs_list
         hypothesis = reply.get("hypothesis")
         expected = reply.get("expected_evidence")
         hyp_text = hypothesis.strip()[:400] if isinstance(hypothesis, str) and hypothesis.strip() else default_hypothesis
@@ -144,36 +157,56 @@ def parse_candidate_choice_with_fallback(text, allowed_ids, evidence_refs, *, fa
             return {
                 "kind": "keep",
                 "candidate_id": "keep",
-                "evidence_refs": refs if reply.get("evidence_refs") else [],
+                "raw_candidate_id": "keep",
+                "evidence_refs": valid_refs,
+                "raw_evidence_refs": raw_refs_seen,
+                "evidence_refs_valid": True,
                 "hypothesis": hyp_text,
                 "expected_evidence": exp_text,
                 "fallback_used": False,
+                "parse_status": "parsed_valid",
+                "parse_error": None,
             }
         return {
             "kind": "select",
             "candidate_id": cid,
-            "evidence_refs": refs,
+            "raw_candidate_id": cid,
+            "evidence_refs": valid_refs,
+            "raw_evidence_refs": raw_refs_seen,
+            "evidence_refs_valid": bool(valid_refs) if refs_list else True,
             "hypothesis": hyp_text,
             "expected_evidence": exp_text,
             "fallback_used": False,
+            "parse_status": "parsed_valid",
+            "parse_error": None,
         }
-    except (ValueError, TypeError):
-        if fallback_id == "keep" or fallback_id not in allowed_set:
+    except (ValueError, TypeError) as exc:
+        if effective_fallback == "keep":
             return {
                 "kind": "keep",
                 "candidate_id": "keep",
+                "raw_candidate_id": None,
                 "evidence_refs": [],
+                "raw_evidence_refs": raw_refs_seen,
+                "evidence_refs_valid": False,
                 "hypothesis": default_hypothesis,
                 "expected_evidence": default_expected,
                 "fallback_used": True,
+                "parse_status": "parse_error",
+                "parse_error": str(exc),
             }
         return {
             "kind": "select",
-            "candidate_id": fallback_id,
-            "evidence_refs": refs_list,
+            "candidate_id": effective_fallback,
+            "raw_candidate_id": None,
+            "evidence_refs": [],
+            "raw_evidence_refs": raw_refs_seen,
+            "evidence_refs_valid": False,
             "hypothesis": default_hypothesis,
             "expected_evidence": default_expected,
             "fallback_used": True,
+            "parse_status": "parse_error",
+            "parse_error": str(exc),
         }
 
 

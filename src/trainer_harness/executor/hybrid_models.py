@@ -7,6 +7,7 @@ models within strict single-thread CPU and wall-time budgets.
 
 from __future__ import annotations
 
+from array import array
 import copy
 from dataclasses import dataclass, field
 import hashlib
@@ -17,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import pickle
+import struct
 import sys
 import tempfile
 import time
@@ -36,11 +38,12 @@ for _env_key in (
 import numpy as np
 from scipy.optimize import minimize
 from sklearn.cluster import KMeans
-from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.model_selection import StratifiedKFold
 
 from .hybrid_features import (
+    B_PURE_DIMLESS_IN_V15_IDX,
     CLASSES,
     FEATURE_DIMS,
     TASKS,
@@ -49,6 +52,8 @@ from .hybrid_features import (
     TaskCFeatureTransformer,
     build_pseudo_group_keys,
     extract_one_list,
+    task_a_aligned_shift_transform,
+    train_only_chronological_shift,
     unlabeled_covariate_shift,
 )
 
@@ -65,10 +70,19 @@ DEFAULT_PHASE1_CONFIG: dict[str, bool] = {
     "enable_c_y_cap": True,
     "enable_c_dual_tail_models": True,
     "enable_c_risk_adjuster": True,
+    "enable_c_oof_risk_relax": True,
+    "enable_c_asym_oof": True,
+    "enable_c_strict_infold_asym_oof": False,
+    "enable_c_extratrees": False,
     "enable_tree_bloat_guard": True,
     "enable_b_gdro": True,
     "enable_b_pure_dimless": True,
     "enable_b_regime_corr": True,
+    "enable_b_pure_cluster": False,
+    "enable_b_regime_pure_cluster": False,
+    "enable_a_aligned_shift": True,
+    "enable_a_train_only_chrono_shift": False,
+    "enable_a_hgb": False,
     "enable_iw_drift": True,
     "enable_simplex_opt": True,
     "enable_drift_router": True,
@@ -422,6 +436,17 @@ def _transform_for_component(dataset_key: str, comp: HybridComponent, x: np.ndar
     return comp.transformer.transform_hgb(x)
 
 
+def _predict_hgb_clf_batch(comp: HybridComponent, x_trans: np.ndarray) -> np.ndarray:
+    probs_partial = np.asarray(comp.estimator.predict_proba(x_trans), dtype=np.float64)
+    classes = comp.classes if comp.classes is not None else tuple(int(c) for c in comp.estimator.classes_)
+    if len(classes) == 6 and classes == (0, 1, 2, 3, 4, 5):
+        return probs_partial
+    full = np.zeros((len(x_trans), 6), dtype=np.float64)
+    for col_idx, cls_idx in enumerate(classes):
+        full[:, cls_idx] = probs_partial[:, col_idx]
+    return full
+
+
 def _predict_component(bundle: HybridBundle, comp: HybridComponent, x: np.ndarray) -> np.ndarray:
     if comp.family == "base_mlp":
         mlp = comp.mlp_override if comp.mlp_override is not None else bundle.base_mlp
@@ -432,6 +457,8 @@ def _predict_component(bundle: HybridBundle, comp: HybridComponent, x: np.ndarra
 
     x_trans = _transform_for_component(bundle.dataset_key, comp, x)
     if bundle.dataset_key == "A":
+        if comp.family.startswith("hgb") or isinstance(comp.estimator, HistGradientBoostingClassifier):
+            return _predict_hgb_clf_batch(comp, x_trans)
         return _predict_logreg_fast(comp, x_trans)
 
     if comp.coef is not None and comp.intercept is not None:
@@ -494,13 +521,18 @@ def _apply_risk_adjuster_batch(
     d_ood_thr = float(ra.get("d_regime_ood_thr", 4.0))
     ood_slope = float(ra.get("ood_upper_slope", 0.0))
     ood_max_pull = float(ra.get("ood_max_pull", 25.0))
+    sigma_hi_thr = float(ra.get("sigma_hi_thr", 0.0))
 
     low_mask = mu < split_thr
     high_mask = mu >= high_thr
     shift_low = np.clip(lam_s * sigma_ens + lam_r * r_recon, 0.0, delta_max)
     ood_pull = np.clip(ood_slope * np.maximum(0.0, d_regime - d_ood_thr), 0.0, ood_max_pull)
     hi_cap = max(delta_hi_max, ood_max_pull)
-    shift_hi = np.clip(lam_hi_s * sigma_ens + ood_pull, 0.0, hi_cap)
+    if sigma_hi_thr > 0.0:
+        hi_sigma_term = np.where((sigma_ens > sigma_hi_thr) | (d_regime > d_ood_thr), lam_hi_s * sigma_ens, 0.0)
+    else:
+        hi_sigma_term = lam_hi_s * sigma_ens
+    shift_hi = np.clip(hi_sigma_term + ood_pull, 0.0, hi_cap)
     return np.where(
         low_mask,
         np.maximum(0.0, mu - shift_low),
@@ -623,6 +655,139 @@ def _predict_hgb_one_compiled(
     return total
 
 
+def _compile_hgb_clf_trees(
+    est: Any,
+    classes: tuple[int, ...] | None = None,
+) -> tuple[
+    tuple[int, ...],
+    tuple[float, ...],
+    tuple[tuple[tuple[tuple[bool, int, float, int, int], ...], ...], ...],
+] | None:
+    """Compile HistGradientBoostingClassifier trees to plain Python tuples for fast single-row eval."""
+    predictors = getattr(est, "_predictors", None)
+    baseline = getattr(est, "_baseline_prediction", None)
+    est_classes = classes if classes is not None else tuple(int(c) for c in getattr(est, "classes_", ()))
+    if not predictors or baseline is None or len(est_classes) < 2:
+        return None
+    base_arr = np.asarray(baseline, dtype=np.float64).ravel()
+    n_tpi = len(predictors[0])
+    if len(base_arr) != n_tpi:
+        return None
+    if len(est_classes) == 2 and n_tpi != 1:
+        return None
+    if len(est_classes) > 2 and n_tpi != len(est_classes):
+        return None
+    iters = []
+    for pred_group in predictors:
+        if len(pred_group) != n_tpi:
+            return None
+        group_trees = []
+        for pred in pred_group:
+            nodes = pred.nodes
+            compiled = []
+            for n in nodes:
+                if n["is_categorical"]:
+                    return None
+                if n["is_leaf"]:
+                    compiled.append((True, 0, float(n["value"]), 0, 0))
+                else:
+                    compiled.append(
+                        (False, int(n["feature_idx"]), float(n["num_threshold"]), int(n["left"]), int(n["right"]))
+                    )
+            group_trees.append(tuple(compiled))
+        iters.append(tuple(group_trees))
+    return est_classes, tuple(float(v) for v in base_arr), tuple(iters)
+
+
+def _predict_hgb_clf_one_compiled(
+    compiled: tuple[
+        tuple[int, ...],
+        tuple[float, ...],
+        tuple[tuple[tuple[tuple[bool, int, float, int, int], ...], ...], ...],
+    ],
+    row: list[float],
+) -> list[float]:
+    classes, base, iters = compiled
+    n_tpi = len(base)
+    scores = list(base)
+    for group_trees in iters:
+        for k in range(n_tpi):
+            nodes = group_trees[k]
+            idx = 0
+            while True:
+                is_leaf, fidx, thr, left, right = nodes[idx]
+                if is_leaf:
+                    scores[k] += thr
+                    break
+                idx = left if row[fidx] <= thr else right
+    if len(classes) == 2:
+        z = scores[0]
+        if z > 500.0:
+            z = 500.0
+        elif z < -500.0:
+            z = -500.0
+        p1 = 1.0 / (1.0 + math.exp(-z))
+        probs_partial = [1.0 - p1, p1]
+    else:
+        m_log = max(scores)
+        exps = [math.exp(v - m_log) for v in scores]
+        s_exp = sum(exps)
+        probs_partial = [e / s_exp for e in exps]
+    if len(classes) == 6 and classes == (0, 1, 2, 3, 4, 5):
+        return probs_partial
+    full = [0.0] * 6
+    for cls_idx, prob in zip(classes, probs_partial):
+        full[cls_idx] = prob
+    return full
+
+
+def _compile_et_trees(
+    est: Any,
+) -> tuple[float, tuple[tuple[tuple[bool, int, float, int, int], ...], ...]] | None:
+    """Compile ExtraTreesRegressor/RandomForestRegressor trees to plain Python tuples."""
+    estimators = getattr(est, "estimators_", None)
+    if not estimators:
+        return None
+    trees = []
+    for dt in estimators:
+        t = getattr(dt, "tree_", None)
+        if t is None:
+            return None
+        c_left = t.children_left
+        c_right = t.children_right
+        feat = t.feature
+        thr = t.threshold
+        val = t.value
+        compiled = []
+        for i in range(t.node_count):
+            left_i = int(c_left[i])
+            if left_i == -1:
+                compiled.append((True, 0, float(val[i, 0, 0]), 0, 0))
+            else:
+                compiled.append((False, int(feat[i]), float(thr[i]), left_i, int(c_right[i])))
+        trees.append(tuple(compiled))
+    return 1.0 / float(len(trees)), tuple(trees)
+
+
+def _predict_et_one_compiled(
+    compiled: tuple[float, tuple[tuple[tuple[bool, int, float, int, int], ...], ...]],
+    row: list[float],
+) -> float:
+    inv_n, trees = compiled
+    # Match sklearn DecisionTreeRegressor float32 DTYPE comparison semantics exactly
+    row32 = array("f", row)
+    total = 0.0
+    for nodes in trees:
+        idx = 0
+        while True:
+            is_leaf, fidx, thr, left, right = nodes[idx]
+            if is_leaf:
+                total += thr
+                break
+            idx = left if row32[fidx] <= thr else right
+    return total * inv_n
+
+
 def _predict_base_mlp_one(mlp: Any, row_list: list[float]) -> np.ndarray | float:
     cache = getattr(mlp, "_fast_mlp_cache", None)
     if cache is None:
@@ -690,6 +855,7 @@ class TaskBRegimeCorrRegressor:
         temp: float,
         delta_k: np.ndarray,
         clip_value: float = 15.0,
+        cluster_col_idx: tuple[int, ...] | None = None,
     ) -> None:
         self.base_hgb = base_hgb
         self.v15_mean = np.asarray(v15_mean, dtype=np.float64)
@@ -700,6 +866,7 @@ class TaskBRegimeCorrRegressor:
         self.temp = max(float(temp), 1e-6)
         self.delta_k = np.asarray(delta_k, dtype=np.float64)
         self.clip_value = float(clip_value)
+        self.cluster_col_idx = tuple(int(i) for i in cluster_col_idx) if cluster_col_idx is not None else None
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -709,7 +876,9 @@ class TaskBRegimeCorrRegressor:
     def predict(self, x_v15_raw: np.ndarray) -> np.ndarray:
         arr = np.asarray(x_v15_raw, dtype=np.float64)
         base_pred = np.asarray(self.base_hgb.predict(arr), dtype=np.float64)
-        z_s = np.clip((arr - self.v15_mean) / self.v15_scale, -self.clip_value, self.clip_value)
+        col_idx = getattr(self, "cluster_col_idx", None)
+        arr_c = arr[:, col_idx] if col_idx is not None else arr
+        z_s = np.clip((arr_c - self.v15_mean) / self.v15_scale, -self.clip_value, self.clip_value)
         z = np.clip((z_s - self.z_mean) / self.z_scale, -10.0, 10.0)
         d2 = np.sum((z[:, None, :] - self.centers[None, :, :]) ** 2, axis=2)
         logits = -d2 / self.temp
@@ -722,6 +891,7 @@ class TaskBRegimeCorrRegressor:
         cache = getattr(self, "_fast_rc_cache", None)
         if cache is None:
             compiled = _compile_hgb_trees(self.base_hgb)
+            col_idx = getattr(self, "cluster_col_idx", None)
             cache = (
                 compiled,
                 self.v15_mean.tolist(),
@@ -732,15 +902,17 @@ class TaskBRegimeCorrRegressor:
                 self.temp,
                 self.delta_k.tolist(),
                 self.clip_value,
+                col_idx,
             )
             self._fast_rc_cache = cache
-        compiled, v_m, v_s, z_m, z_s, centers, temp, delta_k, clip_v = cache
+        compiled, v_m, v_s, z_m, z_s, centers, temp, delta_k, clip_v, col_idx = cache
         if compiled is not None:
             base_val = _predict_hgb_one_compiled(compiled, feats_v15_raw)
         else:
             base_val = float(self.base_hgb.predict(np.asarray([feats_v15_raw], dtype=np.float64))[0])
+        c_feats = [feats_v15_raw[i] for i in col_idx] if col_idx is not None else feats_v15_raw
         z_row: list[float] = []
-        for x, vm, vs, zm, zs in zip(feats_v15_raw, v_m, v_s, z_m, z_s):
+        for x, vm, vs, zm, zs in zip(c_feats, v_m, v_s, z_m, z_s):
             vs_val = (x - vm) / vs
             if vs_val > clip_v:
                 vs_val = clip_v
@@ -777,6 +949,14 @@ def _predict_component_one(bundle: HybridBundle, comp: HybridComponent, row: lis
 
     feats = _transform_one_list(bundle.dataset_key, comp, row)
     if bundle.dataset_key == "A":
+        if comp.family.startswith("hgb") or isinstance(comp.estimator, HistGradientBoostingClassifier):
+            compiled_clf = getattr(comp, "_compiled_hgb_clf", _UNSET)
+            if compiled_clf is _UNSET:
+                compiled_clf = _compile_hgb_clf_trees(comp.estimator, comp.classes)
+                comp._compiled_hgb_clf = compiled_clf
+            if compiled_clf is not None:
+                return _predict_hgb_clf_one_compiled(compiled_clf, feats)
+            return _predict_hgb_clf_batch(comp, np.asarray([feats], dtype=np.float64))[0].tolist()
         cache = getattr(comp, "_fast_lr_cache", None)
         if cache is None and comp.coef is not None and comp.intercept is not None and comp.classes is not None:
             cache = ([c.tolist() for c in comp.coef], comp.intercept.tolist(), comp.classes)
@@ -812,6 +992,15 @@ def _predict_component_one(bundle: HybridBundle, comp: HybridComponent, row: lis
         raw = sum(c * v for c, v in zip(coef_list, feats)) + intercept_f
     elif isinstance(comp.estimator, TaskBRegimeCorrRegressor):
         raw = comp.estimator.predict_one_list(feats)
+    elif isinstance(comp.estimator, ExtraTreesRegressor):
+        compiled_et = getattr(comp, "_compiled_et", _UNSET)
+        if compiled_et is _UNSET:
+            compiled_et = _compile_et_trees(comp.estimator)
+            comp._compiled_et = compiled_et
+        if compiled_et is not None:
+            raw = _predict_et_one_compiled(compiled_et, feats)
+        else:
+            raw = float(comp.estimator.predict(np.asarray([feats], dtype=np.float64))[0])
     else:
         compiled = getattr(comp, "_compiled_hgb", _UNSET)
         if compiled is _UNSET:
@@ -873,6 +1062,7 @@ def _apply_risk_adjuster_one(
     d_ood_thr = float(ra.get("d_regime_ood_thr", 4.0))
     ood_slope = float(ra.get("ood_upper_slope", 0.0))
     ood_max_pull = float(ra.get("ood_max_pull", 25.0))
+    sigma_hi_thr = float(ra.get("sigma_hi_thr", 0.0))
 
     if mu < split_thr:
         shift = lam_s * sigma_ens + lam_r * r_recon
@@ -891,7 +1081,11 @@ def _apply_risk_adjuster_one(
                 ood_pull = ood_max_pull
         if mu >= high_thr:
             hi_cap = delta_hi_max if delta_hi_max >= ood_max_pull else ood_max_pull
-            hi_shift = lam_hi_s * sigma_ens + ood_pull
+            if sigma_hi_thr > 0.0:
+                hi_sigma_term = (lam_hi_s * sigma_ens) if (sigma_ens > sigma_hi_thr or d_regime > d_ood_thr) else 0.0
+            else:
+                hi_sigma_term = lam_hi_s * sigma_ens
+            hi_shift = hi_sigma_term + ood_pull
             if hi_shift < 0.0:
                 hi_shift = 0.0
             elif hi_shift > hi_cap:
@@ -1121,8 +1315,14 @@ def save_bundle(bundle: HybridBundle, candidate_dir: str | Path) -> list[str]:
 
 
 def _is_tree_component(comp: HybridComponent) -> bool:
-    return comp.family.startswith("hgb") or isinstance(
-        comp.estimator, (HistGradientBoostingRegressor, TaskBRegimeCorrRegressor)
+    return comp.family.startswith("hgb") or comp.family == "et" or isinstance(
+        comp.estimator,
+        (
+            HistGradientBoostingRegressor,
+            HistGradientBoostingClassifier,
+            ExtraTreesRegressor,
+            TaskBRegimeCorrRegressor,
+        ),
     )
 
 
@@ -1160,37 +1360,354 @@ def _drop_lowest_priority_tree(convex: list[HybridComponent], residuals: list[Hy
     return True
 
 
+def _strip_transient_caches(obj: Any) -> Any:
+    """Return a shallow copy with transient _fast_* attributes removed for canonical hashing."""
+    if obj is None or not hasattr(obj, "__dict__"):
+        return obj
+    if not any(str(k).startswith("_fast_") for k in obj.__dict__):
+        return obj
+    cloned = copy.copy(obj)
+    cloned.__dict__ = {k: v for k, v in obj.__dict__.items() if not str(k).startswith("_fast_")}
+    return cloned
+
+
+def _update_canonical_digest(hasher: Any, obj: Any) -> None:
+    """Stream a pure value-based, memo-free canonical representation into a SHA-256 hasher.
+
+    Unlike `pickle.dumps`, this is strictly invariant to Python object-identity memoization
+    (e.g., before vs after `pickle.loads(pickle.dumps(...))` or `copy.deepcopy`).
+    """
+    if obj is None:
+        hasher.update(b"N;")
+        return
+    if isinstance(obj, bool):
+        hasher.update(b"B1;" if obj else b"B0;")
+        return
+    if isinstance(obj, np.generic):
+        _update_canonical_digest(hasher, obj.item())
+        return
+    if isinstance(obj, int):
+        hasher.update(f"I{obj};".encode("ascii"))
+        return
+    if isinstance(obj, float):
+        if math.isnan(obj):
+            hasher.update(b"Fnan;")
+        else:
+            val = 0.0 if obj == 0.0 else obj
+            hasher.update(b"F")
+            hasher.update(struct.pack("<d", val))
+        return
+    if isinstance(obj, str):
+        raw = obj.encode("utf-8")
+        hasher.update(f"S{len(raw)}:".encode("ascii"))
+        hasher.update(raw)
+        return
+    if isinstance(obj, (bytes, bytearray)):
+        raw = bytes(obj)
+        hasher.update(f"Y{len(raw)}:".encode("ascii"))
+        hasher.update(raw)
+        return
+    if isinstance(obj, np.ndarray):
+        arr = np.ascontiguousarray(obj)
+        hasher.update(f"A{arr.dtype.str}:{arr.shape}:".encode("ascii"))
+        if arr.dtype == object:
+            for item in arr.flat:
+                _update_canonical_digest(hasher, item)
+        else:
+            raw = arr.tobytes()
+            hasher.update(f"{len(raw)}:".encode("ascii"))
+            hasher.update(raw)
+        return
+    if isinstance(obj, (list, tuple)):
+        tag = b"L" if isinstance(obj, list) else b"T"
+        hasher.update(tag)
+        hasher.update(f"{len(obj)}:".encode("ascii"))
+        for item in obj:
+            _update_canonical_digest(hasher, item)
+        return
+    if isinstance(obj, (set, frozenset)):
+        tag = b"E" if isinstance(obj, set) else b"Z"
+        hasher.update(tag)
+        elem_digests = []
+        for item in obj:
+            sub = hashlib.sha256()
+            _update_canonical_digest(sub, item)
+            elem_digests.append(sub.digest())
+        elem_digests.sort()
+        hasher.update(f"{len(elem_digests)}:".encode("ascii"))
+        for d in elem_digests:
+            hasher.update(d)
+        return
+    if isinstance(obj, dict):
+        items = [
+            (str(k), v)
+            for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))
+            if not str(k).startswith("_fast_") and k != "_sklearn_version"
+        ]
+        hasher.update(f"D{len(items)}:".encode("ascii"))
+        for k, v in items:
+            _update_canonical_digest(hasher, k)
+            _update_canonical_digest(hasher, v)
+        return
+    if isinstance(obj, HistGradientBoostingRegressor):
+        compiled = _compile_hgb_trees(obj)
+        if compiled is not None:
+            _update_canonical_digest(
+                hasher,
+                ("hgb_reg_compiled", getattr(obj, "loss", None), getattr(obj, "quantile", None), compiled),
+            )
+            return
+    if isinstance(obj, HistGradientBoostingClassifier):
+        compiled_clf = _compile_hgb_clf_trees(obj)
+        if compiled_clf is not None:
+            _update_canonical_digest(
+                hasher,
+                ("hgb_clf_compiled", getattr(obj, "loss", None), compiled_clf),
+            )
+            return
+    if hasattr(obj, "__dict__"):
+        hasher.update(b"O")
+        _update_canonical_digest(hasher, type(obj).__module__)
+        _update_canonical_digest(hasher, type(obj).__qualname__)
+        items = [
+            (str(k), v)
+            for k, v in sorted(obj.__dict__.items(), key=lambda kv: str(kv[0]))
+            if not str(k).startswith("_fast_") and k != "_sklearn_version"
+        ]
+        hasher.update(f"{len(items)}:".encode("ascii"))
+        for k, v in items:
+            _update_canonical_digest(hasher, k)
+            _update_canonical_digest(hasher, v)
+        return
+    if hasattr(obj, "__getstate__"):
+        try:
+            state = obj.__getstate__()
+        except Exception:
+            state = None
+        if state is not None:
+            hasher.update(b"G")
+            _update_canonical_digest(hasher, type(obj).__module__)
+            _update_canonical_digest(hasher, type(obj).__qualname__)
+            _update_canonical_digest(hasher, state)
+            return
+    hasher.update(b"R")
+    _update_canonical_digest(hasher, type(obj).__module__)
+    _update_canonical_digest(hasher, type(obj).__qualname__)
+    _update_canonical_digest(hasher, pickle.dumps(obj, protocol=4))
+
+
+def _canonicalize_for_digest(obj: Any) -> Any:
+    """Convert estimator/transformer/array objects to a pickle-roundtrip-invariant canonical structure."""
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
+        return obj
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, np.ndarray):
+        arr = np.ascontiguousarray(obj)
+        return ("ndarray", arr.dtype.str, arr.shape, arr.tobytes())
+    if isinstance(obj, (list, tuple)):
+        return (type(obj).__name__, tuple(_canonicalize_for_digest(v) for v in obj))
+    if isinstance(obj, dict):
+        return (
+            "dict",
+            tuple(
+                (str(k), _canonicalize_for_digest(v))
+                for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))
+                if not str(k).startswith("_fast_") and k != "_sklearn_version"
+            ),
+        )
+    if isinstance(obj, HistGradientBoostingRegressor):
+        compiled = _compile_hgb_trees(obj)
+        if compiled is not None:
+            return (
+                "hgb_reg_compiled",
+                getattr(obj, "loss", None),
+                getattr(obj, "quantile", None),
+                compiled,
+            )
+    if isinstance(obj, HistGradientBoostingClassifier):
+        compiled_clf = _compile_hgb_clf_trees(obj)
+        if compiled_clf is not None:
+            return (
+                "hgb_clf_compiled",
+                getattr(obj, "loss", None),
+                compiled_clf,
+            )
+    if hasattr(obj, "__dict__"):
+        items = tuple(
+            (str(k), _canonicalize_for_digest(v))
+            for k, v in sorted(obj.__dict__.items(), key=lambda kv: str(kv[0]))
+            if not str(k).startswith("_fast_") and k != "_sklearn_version"
+        )
+        return ("obj", type(obj).__module__, type(obj).__qualname__, items)
+    if hasattr(obj, "__getstate__"):
+        try:
+            state = obj.__getstate__()
+        except Exception:
+            state = None
+        if state is not None:
+            return ("state", type(obj).__module__, type(obj).__qualname__, _canonicalize_for_digest(state))
+    return ("raw", type(obj).__module__, type(obj).__qualname__, pickle.dumps(obj, protocol=4))
+
+
+def _component_semantic_digest(comp: HybridComponent) -> str:
+    """Canonical SHA-256 of a component's prediction semantics (excluding name and weight)."""
+    payload = comp.to_payload()
+    hasher = hashlib.sha256()
+    _update_canonical_digest(
+        hasher,
+        (
+            payload["family"],
+            bool(payload["is_residual"]),
+            payload["target_transform"],
+            payload["transform_mode"],
+            float(payload["y_cap"]) if payload["y_cap"] is not None else None,
+            payload["classes"],
+            payload["coef"],
+            payload["intercept"],
+            payload["estimator"],
+            payload["transformer"],
+            payload["mlp_override"],
+        ),
+    )
+    return hasher.hexdigest()
+
+
+def _base_mlp_canonical_bytes(bundle: HybridBundle) -> bytes:
+    if bundle.base_mlp_bytes is not None:
+        return bundle.base_mlp_bytes
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_ckpt = Path(tmp_dir) / BASE_CHECKPOINT_FILENAME
+        bundle.base_mlp.save(tmp_ckpt)
+        return tmp_ckpt.read_bytes()
+
+
+def _canonical_dict_digest(mapping: dict[str, Any] | None) -> str | None:
+    if mapping is None:
+        return None
+    clean = {k: v for k, v in sorted(mapping.items(), key=lambda kv: str(kv[0])) if not str(k).startswith("_")}
+    hasher = hashlib.sha256()
+    _update_canonical_digest(hasher, clean)
+    return hasher.hexdigest()
+
+
+def _bundles_semantically_identical(a: HybridBundle, b: HybridBundle) -> bool:
+    """Return True iff two HybridBundles represent the exact same prediction function."""
+    if a is b:
+        return True
+    if a.dataset_key != b.dataset_key or a.task != b.task:
+        return False
+    if (a.y_cap is None) != (b.y_cap is None):
+        return False
+    if a.y_cap is not None and not math.isclose(float(a.y_cap), float(b.y_cap), rel_tol=0.0, abs_tol=1e-12):
+        return False
+    if _canonical_dict_digest(a.post_refiner) != _canonical_dict_digest(b.post_refiner):
+        return False
+    if _canonical_dict_digest(a.risk_adjuster) != _canonical_dict_digest(b.risk_adjuster):
+        return False
+    if _base_mlp_canonical_bytes(a) != _base_mlp_canonical_bytes(b):
+        return False
+
+    def _agg_weights(bundle: HybridBundle) -> dict[tuple[bool, str], float]:
+        weights: dict[tuple[bool, str], float] = {}
+        for comp in bundle.components:
+            key = (bool(comp.is_residual), _component_semantic_digest(comp))
+            weights[key] = weights.get(key, 0.0) + float(comp.weight)
+        return weights
+
+    wa = _agg_weights(a)
+    wb = _agg_weights(b)
+    if set(wa.keys()) != set(wb.keys()):
+        return False
+    return all(math.isclose(wa[k], wb[k], rel_tol=0.0, abs_tol=1e-12) for k in wa)
+
+
 def _normalize_components(
     components: list[HybridComponent],
     *,
     max_active_trees: int | None = MAX_ACTIVE_TREES,
+    merge_identical: bool = True,
 ) -> list[HybridComponent]:
-    """Normalize convex base/hybrid components separately from signed residual boosters."""
-    convex: list[HybridComponent] = []
-    residuals: list[HybridComponent] = []
-    base_weight = 0.0
-    base_caps: list[float | None] = []
-    for comp in components:
-        if comp.is_residual:
-            if abs(comp.weight) >= MIN_COMPONENT_WEIGHT:
-                residuals.append(copy.copy(comp))
-            continue
-        if comp.weight <= 0.0:
-            continue
-        if comp.family == "base_mlp" and comp.mlp_override is None:
-            base_weight += comp.weight
-            base_caps.append(comp.y_cap)
-        else:
-            convex.append(copy.copy(comp))
-    if base_weight > 0.0:
-        merged_base_cap = (
-            max(float(c) for c in base_caps if c is not None)
-            if base_caps and all(c is not None for c in base_caps)
-            else None
-        )
-        convex.append(HybridComponent(name="base_mlp", family="base_mlp", weight=base_weight, y_cap=merged_base_cap))
+    """Normalize convex base/hybrid components separately from signed residual boosters.
 
-    convex = [c for c in convex if c.weight >= MIN_COMPONENT_WEIGHT]
+    When merge_identical=True (default), merges components with identical prediction semantics
+    (estimator, transformer, target_transform, transform_mode, y_cap, residual flag) BEFORE
+    weight thresholding and tree/component pruning so duplicate copies never inflate tree counts.
+    """
+    if merge_identical:
+        convex_merged: dict[str, tuple[HybridComponent, float]] = {}
+        residual_merged: dict[str, tuple[HybridComponent, float]] = {}
+
+        for comp in components:
+            w = float(comp.weight)
+            new_w = float(getattr(comp, "_new_origin_weight", 0.0))
+            if comp.is_residual:
+                if w == 0.0:
+                    continue
+                sig = _component_semantic_digest(comp)
+                if sig in residual_merged:
+                    existing, best_part = residual_merged[sig]
+                    existing.weight = float(existing.weight + w)
+                    existing._new_origin_weight = float(getattr(existing, "_new_origin_weight", 0.0) + new_w)
+                    if abs(w) > best_part:
+                        existing.name = comp.name
+                        best_part = abs(w)
+                    residual_merged[sig] = (existing, best_part)
+                else:
+                    cloned = copy.copy(comp)
+                    cloned.weight = w
+                    cloned._new_origin_weight = new_w
+                    residual_merged[sig] = (cloned, abs(w))
+                continue
+
+            if w <= 0.0:
+                continue
+            sig = _component_semantic_digest(comp)
+            if sig in convex_merged:
+                existing, best_part = convex_merged[sig]
+                existing.weight = float(existing.weight + w)
+                existing._new_origin_weight = float(getattr(existing, "_new_origin_weight", 0.0) + new_w)
+                if w > best_part:
+                    existing.name = comp.name
+                    best_part = w
+                convex_merged[sig] = (existing, best_part)
+            else:
+                cloned = copy.copy(comp)
+                cloned.weight = w
+                cloned._new_origin_weight = new_w
+                convex_merged[sig] = (cloned, w)
+
+        convex = [c for c, _ in convex_merged.values() if c.weight >= MIN_COMPONENT_WEIGHT]
+        residuals = [c for c, _ in residual_merged.values() if abs(c.weight) >= MIN_COMPONENT_WEIGHT]
+    else:
+        convex = []
+        residuals = []
+        base_weight = 0.0
+        base_new_w = 0.0
+        base_caps: list[float | None] = []
+        for comp in components:
+            if comp.is_residual:
+                if abs(comp.weight) >= MIN_COMPONENT_WEIGHT:
+                    residuals.append(copy.copy(comp))
+                continue
+            if comp.weight <= 0.0:
+                continue
+            if comp.family == "base_mlp" and comp.mlp_override is None:
+                base_weight += comp.weight
+                base_new_w += float(getattr(comp, "_new_origin_weight", 0.0))
+                base_caps.append(comp.y_cap)
+            else:
+                convex.append(copy.copy(comp))
+        if base_weight > 0.0:
+            merged_base_cap = (
+                max(float(c) for c in base_caps if c is not None)
+                if base_caps and all(c is not None for c in base_caps)
+                else None
+            )
+            bc = HybridComponent(name="base_mlp", family="base_mlp", weight=base_weight, y_cap=merged_base_cap)
+            bc._new_origin_weight = base_new_w
+            convex.append(bc)
+        convex = [c for c in convex if c.weight >= MIN_COMPONENT_WEIGHT]
     if not convex:
         convex = [HybridComponent(name="base_mlp", family="base_mlp", weight=1.0)]
     convex.sort(key=lambda c: (-c.weight, c.name))
@@ -1347,19 +1864,21 @@ def blend_bundles(
         return new_bundle
     if alpha == 0.0:
         return parent_bundle
+    if _bundles_semantically_identical(new_bundle, parent_bundle):
+        return parent_bundle
 
     scaled: list[HybridComponent] = []
-    new_marker = object()
     for comp in new_bundle.components:
         c = copy.copy(comp)
         c.weight = comp.weight * alpha
-        c._blend_origin = new_marker
+        c._new_origin_weight = abs(float(c.weight))
         scaled.append(c)
 
     parent_differs = new_bundle.base_mlp_bytes != parent_bundle.base_mlp_bytes
     for comp in parent_bundle.components:
         c = copy.copy(comp)
         c.weight = comp.weight * (1.0 - alpha)
+        c._new_origin_weight = 0.0
         if c.family == "base_mlp" and c.mlp_override is None and parent_differs:
             c.mlp_override = _clone_base_mlp(parent_bundle.base_mlp)
         scaled.append(c)
@@ -1367,19 +1886,17 @@ def blend_bundles(
     out_base_mlp = new_bundle.base_mlp
     out_base_mlp_bytes = new_bundle.base_mlp_bytes
     max_trees = MAX_ACTIVE_TREES if enable_tree_bloat_guard else None
-    components = _normalize_components(scaled, max_active_trees=max_trees)
+    components = _normalize_components(
+        scaled, max_active_trees=max_trees, merge_identical=enable_tree_bloat_guard
+    )
     if enable_tree_bloat_guard:
         components = _enforce_bundle_size_budget(components)
-    new_base_weight = sum(
-        float(c.weight) for c in new_bundle.components if c.family == "base_mlp" and c.mlp_override is None
-    )
     new_survived = any(
-        getattr(c, "_blend_origin", None) is new_marker
-        or (c.family == "base_mlp" and c.mlp_override is None and alpha * new_base_weight >= MIN_COMPONENT_WEIGHT)
+        float(getattr(c, "_new_origin_weight", 0.0)) >= MIN_COMPONENT_WEIGHT
         for c in components
     )
     for c in components:
-        c.__dict__.pop("_blend_origin", None)
+        c.__dict__.pop("_new_origin_weight", None)
     if not new_survived:
         return parent_bundle
     has_residual = any(c.is_residual for c in components)
@@ -1865,11 +2382,185 @@ def _race_task_a(
             records.append(rec_iw)
             lr_records.append(rec_iw)
 
+    hgb_a_records: list[dict[str, Any]] = []
+    if cfg.get("enable_a_hgb", False) and len(unique_cls) >= 2 and len(x_train) >= 30 and (time.perf_counter() - t_start) < cpu_budget_s:
+        a_min_leaf = min(20, max(2, len(x_train) // 25))
+        t1 = time.perf_counter()
+        hgb_log = HistGradientBoostingClassifier(
+            max_iter=45,
+            max_depth=3,
+            learning_rate=0.10,
+            min_samples_leaf=a_min_leaf,
+            l2_regularization=6.0,
+            max_bins=64,
+            class_weight="balanced",
+            random_state=seed,
+        )
+        hgb_log.fit(x_tr_s, y_train)
+        comp_hl = HybridComponent(
+            name="a_hgb_log",
+            family="hgb_clf",
+            weight=0.95,
+            estimator=hgb_log,
+            transformer=transformer,
+            classes=tuple(int(c) for c in hgb_log.classes_),
+        )
+        bundle_hl = _anchored_bundle(
+            dataset_key="A",
+            task="classification",
+            family="hgb_clf",
+            round_index=round_index,
+            mlp_bundle=anchor_mlp,
+            convex_comps=[(comp_hl, 0.95)],
+            base_weight=0.05,
+            metadata={"max_iter": 45, "max_depth": 3, "mode": "signed_log", "base_mlp_weight": 0.05},
+        )
+        rec_hl = _make_record(
+            "a_hgb_log",
+            "hgb_clf",
+            {"max_iter": 45, "max_depth": 3, "mode": "signed_log"},
+            bundle_hl,
+            predict_batch(bundle_hl, x_val),
+            feat_time + (time.perf_counter() - t1),
+        )
+        records.append(rec_hl)
+        hgb_a_records.append(rec_hl)
+
+        if (time.perf_counter() - t_start) < cpu_budget_s:
+            t1 = time.perf_counter()
+            transformer_dual = TaskAFeatureTransformer(mode="dual_space").fit(x_train)
+            x_tr_dual = transformer_dual.transform(x_train)
+            hgb_dual = HistGradientBoostingClassifier(
+                max_iter=45,
+                max_depth=3,
+                learning_rate=0.10,
+                min_samples_leaf=a_min_leaf,
+                l2_regularization=8.0,
+                max_bins=64,
+                class_weight="balanced",
+                random_state=seed,
+            )
+            hgb_dual.fit(x_tr_dual, y_train)
+            comp_hd = HybridComponent(
+                name="a_hgb_dual",
+                family="hgb_clf",
+                weight=0.95,
+                estimator=hgb_dual,
+                transformer=transformer_dual,
+                classes=tuple(int(c) for c in hgb_dual.classes_),
+            )
+            bundle_hd = _anchored_bundle(
+                dataset_key="A",
+                task="classification",
+                family="hgb_clf",
+                round_index=round_index,
+                mlp_bundle=anchor_mlp,
+                convex_comps=[(comp_hd, 0.95)],
+                base_weight=0.05,
+                metadata={"max_iter": 45, "max_depth": 3, "mode": "dual_space", "base_mlp_weight": 0.05},
+            )
+            rec_hd = _make_record(
+                "a_hgb_dual",
+                "hgb_clf",
+                {"max_iter": 45, "max_depth": 3, "mode": "dual_space"},
+                bundle_hd,
+                predict_batch(bundle_hd, x_val),
+                time.perf_counter() - t1,
+            )
+            records.append(rec_hd)
+            hgb_a_records.append(rec_hd)
+
+        if (
+            cfg.get("enable_iw_drift", True)
+            and shift_info is not None
+            and shift_info.get("triggered")
+            and shift_info.get("weights") is not None
+            and (time.perf_counter() - t_start) < cpu_budget_s
+        ):
+            t1 = time.perf_counter()
+            w_iw_raw = np.asarray(shift_info["weights"], dtype=np.float64)
+            inv_freq_h = np.zeros(6, dtype=np.float64)
+            for cls_id, cnt in zip(unique_cls, cls_counts):
+                inv_freq_h[int(cls_id)] = len(x_train) / (len(unique_cls) * float(cnt))
+            w_iw_h = w_iw_raw * inv_freq_h[y_train]
+            w_iw_h /= max(float(w_iw_h.mean()), 1e-12)
+            hgb_iw = HistGradientBoostingClassifier(
+                max_iter=45,
+                max_depth=3,
+                learning_rate=0.10,
+                min_samples_leaf=a_min_leaf,
+                l2_regularization=6.0,
+                max_bins=64,
+                random_state=seed,
+            )
+            hgb_iw.fit(x_tr_s, y_train, sample_weight=w_iw_h)
+            comp_hiw = HybridComponent(
+                name="a_hgb_iw",
+                family="hgb_clf",
+                weight=0.95,
+                estimator=hgb_iw,
+                transformer=transformer,
+                classes=tuple(int(c) for c in hgb_iw.classes_),
+            )
+            bundle_hiw = _anchored_bundle(
+                dataset_key="A",
+                task="classification",
+                family="hgb_clf",
+                round_index=round_index,
+                mlp_bundle=anchor_mlp,
+                convex_comps=[(comp_hiw, 0.95)],
+                base_weight=0.05,
+                metadata={
+                    "max_iter": 45,
+                    "max_depth": 3,
+                    "weighting": "density_ratio_iw",
+                    "domain_auc": shift_info.get("domain_auc"),
+                    "base_mlp_weight": 0.05,
+                },
+            )
+            rec_hiw = _make_record(
+                "a_hgb_iw",
+                "hgb_clf",
+                {"max_iter": 45, "max_depth": 3, "weighting": "density_ratio_iw"},
+                bundle_hiw,
+                predict_batch(bundle_hiw, x_val),
+                feat_time + (time.perf_counter() - t1),
+            )
+            records.append(rec_hiw)
+            hgb_a_records.append(rec_hiw)
+
     best_lr: dict[str, Any] | None = None
+    best_hgb: dict[str, Any] | None = None
+    ens_hgb_lr_rec: dict[str, Any] | None = None
     rec_z_cand = next((r for r in lr_records if r["candidate_id"] == "a_lr_sensor_z_c0.5"), None)
+    if hgb_a_records:
+        hgb_a_records.sort(key=lambda r: _macro_f1(r["val_preds"], y_val), reverse=True)
+        best_hgb = hgb_a_records[0]
     if lr_records:
         lr_records.sort(key=lambda r: _macro_f1(r["val_preds"], y_val), reverse=True)
         best_lr = lr_records[0]
+        if best_hgb is not None:
+            hgb_comp = next(c for c in best_hgb["model_obj"].components if c.family == "hgb_clf")
+            lr_comp_mix = next(c for c in best_lr["model_obj"].components if c.family == "logreg")
+            ens_hl_bundle = _anchored_bundle(
+                dataset_key="A",
+                task="classification",
+                family="ensemble",
+                round_index=round_index,
+                mlp_bundle=anchor_mlp,
+                convex_comps=[(hgb_comp, 0.45), (lr_comp_mix, 0.45)],
+                base_weight=0.10,
+                metadata={"hgb": best_hgb["candidate_id"], "lr": best_lr["candidate_id"], "base_mlp_weight": 0.10},
+            )
+            ens_hgb_lr_rec = _make_record(
+                "a_ens_hgb_lr",
+                "ensemble",
+                {"hgb": best_hgb["candidate_id"], "lr": best_lr["candidate_id"]},
+                ens_hl_bundle,
+                predict_batch(ens_hl_bundle, x_val),
+                0.001,
+            )
+            records.append(ens_hgb_lr_rec)
         if rec_z_cand is not None and best_lr["candidate_id"] != rec_z_cand["candidate_id"]:
             ens_sz = blend_bundles(
                 rec_z_cand["model_obj"], best_lr["model_obj"], 0.30, candidate_id="a_ens_log_sensorz_30"
@@ -1990,6 +2681,52 @@ def _race_task_a(
                                 fit_wall,
                             )
                         )
+                if best_hgb is not None:
+                    hgb_cid = f"a_hgb_pair{suffix}_r1"
+                    hgb_ref = _with_post_refiner(
+                        best_hgb["model_obj"],
+                        _make_refiner(pair, ridge_r1),
+                        family="ensemble",
+                        metadata_extra={
+                            "base": best_hgb["candidate_id"],
+                            "pair": list(pair),
+                            "ridge_alpha": 1.0,
+                            "temp": 5.0,
+                        },
+                    )
+                    records.append(
+                        _make_record(
+                            hgb_cid,
+                            "ensemble",
+                            {"base": best_hgb["candidate_id"], "pair": list(pair), "ridge_alpha": 1.0, "temp": 5.0},
+                            hgb_ref,
+                            predict_batch(hgb_ref, x_val),
+                            fit_wall,
+                        )
+                    )
+                if ens_hgb_lr_rec is not None:
+                    hl_cid = f"a_hgb_lr_pair{suffix}_r1"
+                    hl_ref = _with_post_refiner(
+                        ens_hgb_lr_rec["model_obj"],
+                        _make_refiner(pair, ridge_r1),
+                        family="ensemble",
+                        metadata_extra={
+                            "base": "a_ens_hgb_lr",
+                            "pair": list(pair),
+                            "ridge_alpha": 1.0,
+                            "temp": 5.0,
+                        },
+                    )
+                    records.append(
+                        _make_record(
+                            hl_cid,
+                            "ensemble",
+                            {"base": "a_ens_hgb_lr", "pair": list(pair), "ridge_alpha": 1.0, "temp": 5.0},
+                            hl_ref,
+                            predict_batch(hl_ref, x_val),
+                            fit_wall,
+                        )
+                    )
     return records
 
 
@@ -2531,7 +3268,15 @@ def _race_task_b(
         t1 = time.perf_counter()
         k_clusters = min(5, max(2, len(x_train) // 150))
         km = KMeans(n_clusters=k_clusters, n_init=3, max_iter=80, random_state=seed)
-        clusters = km.fit_predict(x_tr_v15_s)
+        if cfg.get("enable_b_pure_cluster", False):
+            x_tr_pure_c = x_tr_v15_s[:, B_PURE_DIMLESS_IN_V15_IDX]
+            p_mean = x_tr_pure_c.mean(axis=0)
+            p_std = x_tr_pure_c.std(axis=0)
+            p_scale = np.where(p_std < 1e-12, 1.0, p_std)
+            x_km_in = np.clip((x_tr_pure_c - p_mean) / p_scale, -10.0, 10.0)
+        else:
+            x_km_in = x_tr_v15_s
+        clusters = km.fit_predict(x_km_in)
         cnts = np.bincount(clusters, minlength=k_clusters)
         w_inv = np.sqrt(len(x_train) / (float(k_clusters) * np.maximum(cnts[clusters], 1)))
         w_init = np.clip(w_inv, 0.8, 1.3)
@@ -2627,10 +3372,13 @@ def _race_task_b(
         rc_splits = _contiguous_block_splits(len(x_train), max_splits=3, min_block_rows=15)
         if rc_splits:
             t1 = time.perf_counter()
-            z_mean_rc = x_tr_v15_s.mean(axis=0)
-            z_std_rc = x_tr_v15_s.std(axis=0)
+            use_pure_rc = bool(cfg.get("enable_b_regime_pure_cluster", False))
+            rc_col_idx = B_PURE_DIMLESS_IN_V15_IDX if use_pure_rc else None
+            x_rc_src = x_tr_v15_s[:, rc_col_idx] if rc_col_idx is not None else x_tr_v15_s
+            z_mean_rc = x_rc_src.mean(axis=0)
+            z_std_rc = x_rc_src.std(axis=0)
             z_scale_rc = np.where(z_std_rc < 1e-12, 1.0, z_std_rc)
-            z_tr_rc = np.clip((x_tr_v15_s - z_mean_rc) / z_scale_rc, -10.0, 10.0)
+            z_tr_rc = np.clip((x_rc_src - z_mean_rc) / z_scale_rc, -10.0, 10.0)
             k_rc = 3
             km_rc = KMeans(n_clusters=k_rc, n_init=5, max_iter=100, random_state=seed).fit(z_tr_rc)
             centers_rc = km_rc.cluster_centers_
@@ -2670,14 +3418,15 @@ def _race_task_b(
 
             rc_estimator = TaskBRegimeCorrRegressor(
                 base_hgb=hgb_v15,
-                v15_mean=transformer.v15_mean_,
-                v15_scale=transformer.v15_scale_,
+                v15_mean=transformer.v15_mean_[list(rc_col_idx)] if rc_col_idx is not None else transformer.v15_mean_,
+                v15_scale=transformer.v15_scale_[list(rc_col_idx)] if rc_col_idx is not None else transformer.v15_scale_,
                 z_mean=z_mean_rc,
                 z_scale=z_scale_rc,
                 centers=centers_rc,
                 temp=temp_rc,
                 delta_k=delta_k_rc,
                 clip_value=transformer.clip_value,
+                cluster_col_idx=rc_col_idx,
             )
             comp_rc = HybridComponent(
                 name="b_shared_regime_corr",
@@ -2711,55 +3460,9 @@ def _race_task_b(
     elif cfg["enable_b_regime_corr"] and len(x_train) >= 60:
         truncated_stages.append("b_shared_regime_corr")
 
-    if (
-        cfg["enable_iw_drift"]
-        and shift_info is not None
-        and shift_info.get("triggered")
-        and shift_info.get("weights") is not None
-        and _remaining_race_s(deadline_mono) >= est_b_hgb
-    ):
-        t1 = time.perf_counter()
-        w_iw_b = np.clip(np.sqrt(np.maximum(1e-6, np.asarray(shift_info["weights"], dtype=np.float64))), 0.75, 1.5)
-        w_iw_b /= max(float(w_iw_b.mean()), 1e-12)
-        hgb_iw = HistGradientBoostingRegressor(
-            loss="squared_error",
-            max_iter=150,
-            max_depth=4,
-            learning_rate=0.07,
-            min_samples_leaf=b_min_leaf,
-            l2_regularization=5.0,
-            random_state=seed,
-        )
-        hgb_iw.fit(x_tr_v15_raw, y_train_sqrt, sample_weight=w_iw_b)
-        comp_iw_b = HybridComponent(
-            name="b_dimless_sqrt_iw",
-            family="hgb_sqrt",
-            weight=0.90,
-            estimator=hgb_iw,
-            transformer=transformer,
-            target_transform="sqrt",
-            transform_mode="v15_raw",
-        )
-        bundle_iw_b = _anchored_bundle(
-            dataset_key="B",
-            task="regression",
-            family="ensemble",
-            round_index=round_index,
-            mlp_bundle=mlp_bundle,
-            convex_comps=[(comp_iw_b, 0.90)],
-            base_weight=0.10,
-            metadata={"max_iter": 150, "target_transform": "sqrt", "weighting": "density_ratio_iw"},
-        )
-        rec_iw_b = _make_record(
-            "b_dimless_sqrt_iw",
-            "hgb_sqrt",
-            {"max_iter": 150, "target_transform": "sqrt", "weighting": "density_ratio_iw"},
-            bundle_iw_b,
-            predict_batch(bundle_iw_b, x_val),
-            v15_feat_time + (time.perf_counter() - t1),
-        )
-        records.append(rec_iw_b)
-        dimless_records["b_dimless_sqrt_iw"] = rec_iw_b
+    # V19 SDK 1.0.5 zero-gray-zone boundary: never fit Task B training weights on x_va.
+    # (unlabeled_covariate_shift is restricted to read-only drift diagnostics only.)
+    w_iw_b = None
 
     # Direct damped parent-residual correction: strictly blocked when parent already has residual layers
     # or when caller blocks same-window / small-delta in-sample residual stacking.
@@ -3248,6 +3951,8 @@ def _calibrate_c_risk_bundle(
     y_train: np.ndarray,
     transformer: TaskCFeatureTransformer,
     x_val: np.ndarray,
+    *,
+    relax_oof_gate: bool = True,
 ) -> tuple[HybridBundle, np.ndarray, dict[str, float]] | None:
     """Calibrate piecewise risk_adjuster strictly on training contiguous-block OOF (zero y_val)."""
     if len(convex_oof) < 2 or len(y_train) < 30:
@@ -3268,15 +3973,29 @@ def _calibrate_c_risk_bundle(
     base_nasa, base_low_p95 = _c_nasa_and_low_p95(mu_oof, y_train)
     if not math.isfinite(base_nasa):
         return None
+    # Short-circuit dormant downward-only calibration when OOF NASA is >95% underestimation (pred < y).
+    err_oof = mu_oof - y_train
+    with np.errstate(over="ignore", invalid="ignore"):
+        pen_oof = np.expm1(np.abs(err_oof) / np.where(err_oof < 0.0, 13.0, 10.0))
+    if np.isfinite(pen_oof).all() and base_nasa > 0.0:
+        nasa_under_oof = float((np.where(err_oof < 0.0, pen_oof, 0.0) / len(y_train)).sum())
+        if nasa_under_oof / base_nasa > 0.95:
+            return None
     base_score = base_rmse + 2.5 * math.log1p(max(0.0, base_nasa))
 
     split_thr = 180.0
     high_thr = 250.0
     ood_slope = 8.0
     ood_max_pull = 25.0
+    sigma_hi_thr = float(np.quantile(sigma_ens, 0.85)) if relax_oof_gate else 0.0
     low_mask = mu_oof < split_thr
     high_mask = mu_oof >= high_thr
     ood_pull = np.clip(ood_slope * np.maximum(0.0, d_regime_oof - d_ood_thr), 0.0, ood_max_pull)
+    hi_gate_mask = (sigma_ens > sigma_hi_thr) | (d_regime_oof > d_ood_thr) if sigma_hi_thr > 0.0 else None
+
+    rmse_tol = 0.06 if relax_oof_gate else 1e-9
+    nasa_ratio_max = 0.95 if relax_oof_gate else 0.98
+    score_gain_min = 0.05 if relax_oof_gate else 1e-6
 
     best: tuple[float, float, float, float, float, float] | None = None
     for lam_s in (0.0, 0.08):
@@ -3289,7 +4008,12 @@ def _calibrate_c_risk_bundle(
                 for dhi_max in (12.0, 20.0):
                     if lam_hi_s == 0.0 and dhi_max != 12.0:
                         continue
-                    shift_hi = np.clip(lam_hi_s * sigma_ens + ood_pull, 0.0, max(dhi_max, ood_max_pull))
+                    hi_sigma_term = (
+                        np.where(hi_gate_mask, lam_hi_s * sigma_ens, 0.0)
+                        if hi_gate_mask is not None
+                        else (lam_hi_s * sigma_ens)
+                    )
+                    shift_hi = np.clip(hi_sigma_term + ood_pull, 0.0, max(dhi_max, ood_max_pull))
                     cal = np.where(
                         low_mask,
                         np.maximum(0.0, mu_oof - shift_low),
@@ -3298,15 +4022,15 @@ def _calibrate_c_risk_bundle(
                     if bundle.y_cap is not None:
                         cal = np.minimum(cal, float(bundle.y_cap))
                     cal_rmse = _rmse(cal, y_train)
-                    if cal_rmse > base_rmse + 1e-9:
+                    if cal_rmse > base_rmse + rmse_tol:
                         continue
                     cal_nasa, cal_low_p95 = _c_nasa_and_low_p95(cal, y_train)
-                    if not math.isfinite(cal_nasa) or cal_nasa > base_nasa * 0.98:
+                    if not math.isfinite(cal_nasa) or cal_nasa > base_nasa * nasa_ratio_max:
                         continue
                     if base_low_p95 is not None and (cal_low_p95 is None or cal_low_p95 > base_low_p95 + 1e-9):
                         continue
                     cal_score = cal_rmse + 2.5 * math.log1p(max(0.0, cal_nasa))
-                    if cal_score < base_score - 1e-6 and (best is None or cal_score < best[0]):
+                    if cal_score < base_score - score_gain_min and (best is None or cal_score < best[0]):
                         best = (cal_score, lam_s, lam_r, dmax, lam_hi_s, dhi_max)
 
     if best is None:
@@ -3323,6 +4047,7 @@ def _calibrate_c_risk_bundle(
         "d_regime_ood_thr": round(float(d_ood_thr), 4),
         "ood_upper_slope": ood_slope,
         "ood_max_pull": ood_max_pull,
+        "sigma_hi_thr": round(float(sigma_hi_thr), 6),
         "transformer": transformer,
     }
     cal_bundle = HybridBundle(
@@ -3345,6 +4070,62 @@ def _calibrate_c_risk_bundle(
         "lambda_hi_sigma": lam_hi_s,
         "delta_hi_max": dhi_max,
     }
+
+
+def _compute_c_asym_oof_predictions(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    *,
+    x_tr_hgb_m: np.ndarray | None = None,
+    use_manifold: bool = True,
+    strict_infold: bool = True,
+    is_large_c: bool | None = None,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Compute 2-fold contiguous-block OOF pilot predictions & asymmetric weights for Task C.
+
+    When strict_infold=True, TaskCFeatureTransformer (including healthy-manifold q70
+    label subset and regime scalers) is fitted strictly inside each training fold tr_i,
+    guaranteeing zero influence from held-out fold labels y_train[va_i].
+    """
+    n_c = len(x_train)
+    asym_splits = _contiguous_block_splits(n_c, max_splits=2, min_block_rows=15)
+    if not asym_splits:
+        return None
+    large_flag = (n_c > 50_000) if is_large_c is None else bool(is_large_c)
+    oof_base_asym = np.zeros(n_c, dtype=np.float64)
+    n_it_asym_oof = 24 if large_flag else 45
+    for tr_i, va_i in asym_splits:
+        if strict_infold or x_tr_hgb_m is None:
+            fold_tf = TaskCFeatureTransformer(seed=seed).fit(
+                x_train[tr_i], y_train[tr_i] if use_manifold else None
+            )
+            if use_manifold:
+                x_ftr = fold_tf.transform_hgb_manifold(x_train[tr_i])
+                x_fva = fold_tf.transform_hgb_manifold(x_train[va_i])
+            else:
+                x_ftr = fold_tf.transform_hgb_hi(x_train[tr_i])
+                x_fva = fold_tf.transform_hgb_hi(x_train[va_i])
+        else:
+            x_ftr = x_tr_hgb_m[tr_i]
+            x_fva = x_tr_hgb_m[va_i]
+        h_asym_f = HistGradientBoostingRegressor(
+            loss="squared_error",
+            max_iter=n_it_asym_oof,
+            max_depth=4,
+            learning_rate=0.10,
+            min_samples_leaf=min(60, max(5, len(tr_i) // 10)),
+            l2_regularization=6.0,
+            max_bins=64 if large_flag else 255,
+            random_state=seed,
+        )
+        h_asym_f.fit(x_ftr, y_train[tr_i])
+        oof_base_asym[va_i] = np.maximum(0.0, h_asym_f.predict(x_fva))
+    err_asym = oof_base_asym - y_train
+    hi_term = np.where(y_train >= 240.0, 1.4 * np.minimum(1.5, np.maximum(0.0, -err_asym) / 80.0), 0.0)
+    lo_term = np.where(y_train < 120.0, 0.8 * np.minimum(1.2, np.maximum(0.0, err_asym) / 50.0), 0.0)
+    w_asym_oof = np.clip(1.0 + hi_term + lo_term, 1.0, 3.2)
+    return oof_base_asym, w_asym_oof
 
 
 def _compute_c_oof_predictions(
@@ -3764,14 +4545,13 @@ def _race_task_c(
         if first_hybrid_s is None:
             first_hybrid_s = round(time.perf_counter() - t_start, 4)
 
-    # Tier 2 & 3: Prioritize high-ROI dual-tail/manifold/quantile trees first so 8s/16s windows
+    # Tier 2 & 3: Prioritize high-ROI dual-tail/manifold/quantile trees first so tight windows
     # always finish core combinations; defer legacy depth-4 c_hgb_mse to last.
+    # V20: Decouple recipe tree iterations from cpu_budget_s so crossing 10s/20s thresholds
+    # never mutates model recipes; deadline_mono alone decides which stages complete.
     is_large_c = len(x_train) > 50_000
-    n_iter = 55 if (is_large_c and cpu_budget_s <= 20.0) else (60 if is_large_c else 100)
-    if is_large_c:
-        n_iter_d5 = 60 if cpu_budget_s <= 10.0 else (72 if cpu_budget_s <= 20.0 else 80)
-    else:
-        n_iter_d5 = 100
+    n_iter = 55 if is_large_c else 100
+    n_iter_d5 = 72 if is_large_c else 100
     min_leaf = min(80, max(5, len(x_train) // 10))
     min_leaf_d5 = min(60, max(5, len(x_train) // 10))
     est_hgb_s = 1.1 if is_large_c else 0.15
@@ -3785,45 +4565,39 @@ def _race_task_c(
         hgb_specs.append(
             ("c_hgb_dual_tail_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "identity", "squared_error", w_dual_tail, man_mode, True)
         )
+        hgb_specs.append(
+            ("c_hgb_q42_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "identity", "quantile", None, man_mode, True)
+        )
+    if (
+        cfg.get("enable_c_asym_oof", True)
+        and len(x_train) >= 60
+        and _remaining_race_s(deadline_mono) >= (2.4 if is_large_c else 0.25)
+    ):
+        asym_res = _compute_c_asym_oof_predictions(
+            x_train,
+            y_train,
+            x_tr_hgb_m=x_tr_hgb_m,
+            use_manifold=bool(cfg["enable_c_manifold"]),
+            strict_infold=bool(cfg.get("enable_c_strict_infold_asym_oof", False)),
+            is_large_c=is_large_c,
+            seed=seed,
+        )
+        if asym_res is not None:
+            _, w_asym_oof = asym_res
+            hgb_specs.append(
+                ("c_hgb_asym_oof_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 8.0, "identity", "squared_error", w_asym_oof, man_mode, True)
+            )
     hgb_specs.extend([
         ("c_hgb_mse_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "identity", "squared_error", None, man_mode, False),
         ("c_hgb_sqrt_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "sqrt", "squared_error", None, man_mode, True),
     ])
-    if (
-        cfg["enable_iw_drift"]
-        and shift_info is not None
-        and shift_info.get("triggered")
-        and shift_info.get("weights") is not None
-        and drift_regime == "COVARIATE_SHIFT"
-    ):
-        w_iw_c = np.clip(np.sqrt(np.maximum(1e-6, np.asarray(shift_info["weights"], dtype=np.float64))), 0.65, 1.75)
-        w_iw_c /= max(float(w_iw_c.mean()), 1e-12)
-        hgb_specs.append(
-            ("c_hgb_iw", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "identity", "squared_error", w_iw_c, man_mode, True)
-        )
-    if cfg["enable_c_dual_tail_models"]:
-        hgb_specs.append(
-            ("c_hgb_q42_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "identity", "quantile", None, man_mode, True)
-        )
+    # V19 SDK 1.0.5 zero-gray-zone boundary: never fit Task C training weights on x_va.
     hgb_specs.append(
         ("c_hgb_log1p_d5", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "log1p", "squared_error", None, man_mode, True)
     )
-    if (
-        cfg["enable_iw_drift"]
-        and shift_info is not None
-        and shift_info.get("triggered")
-        and shift_info.get("weights") is not None
-        and drift_regime != "COVARIATE_SHIFT"
-    ):
-        w_iw_c = np.clip(np.sqrt(np.maximum(1e-6, np.asarray(shift_info["weights"], dtype=np.float64))), 0.65, 1.75)
-        w_iw_c /= max(float(w_iw_c.mean()), 1e-12)
-        hgb_specs.append(
-            ("c_hgb_iw", n_iter_d5, 5, 0.08, min_leaf_d5, 6.0, "identity", "squared_error", w_iw_c, man_mode, True)
-        )
-    if not (is_large_c and cpu_budget_s <= 18.0):
-        hgb_specs.append(
-            ("c_hgb_mse", n_iter, 4, 0.09, min_leaf, 8.0, "identity", "squared_error", None, "hgb_hi", False)
-        )
+    hgb_specs.append(
+        ("c_hgb_mse", n_iter, 4, 0.09, min_leaf, 8.0, "identity", "squared_error", None, "hgb_hi", False)
+    )
 
     hgb_records: dict[str, dict[str, Any]] = {}
     hgb_specs_map: dict[str, dict[str, Any]] = {}
@@ -3923,6 +4697,64 @@ def _race_task_c(
             "feat_mode": feat_mode,
         }
 
+    h_et: dict[str, Any] | None = None
+    if (
+        cfg.get("enable_c_extratrees", False)
+        and len(x_train) >= 60
+        and _remaining_race_s(deadline_mono) >= (2.8 if is_large_c else 0.35)
+    ):
+        t1 = time.perf_counter()
+        et_kwargs: dict[str, Any] = {
+            "n_estimators": 40,
+            "max_depth": 12,
+            "min_samples_leaf": 25 if is_large_c else max(2, min(15, len(x_train) // 25)),
+            "max_features": 0.7,
+            "n_jobs": 1,
+            "random_state": seed,
+        }
+        if is_large_c:
+            et_kwargs["bootstrap"] = True
+            et_kwargs["max_samples"] = 0.45
+        et_est = ExtraTreesRegressor(**et_kwargs)
+        et_est.fit(x_tr_hgb_m, y_train)
+        comp_et = HybridComponent(
+            name="c_et_man",
+            family="et",
+            weight=0.75,
+            estimator=et_est,
+            transformer=transformer,
+            target_transform="identity",
+            transform_mode=man_mode,
+            y_cap=y_cap,
+        )
+        pred_et = np.maximum(0.0, np.asarray(et_est.predict(x_va_hgb_m), dtype=np.float64))
+        if y_cap is not None:
+            pred_et = np.minimum(pred_et, y_cap)
+        comp_va_raw["c_et_man"] = pred_et
+        bundle_et = _anchored_bundle(
+            dataset_key="C",
+            task="regression",
+            family="ensemble",
+            round_index=round_index,
+            mlp_bundle=mlp_bundle,
+            convex_comps=[(comp_et, 0.75)],
+            base_weight=0.25,
+            metadata={"n_estimators": 40, "max_depth": 12, "base_mlp_weight": 0.25},
+            y_cap=y_cap,
+            enable_tree_bloat_guard=guard_trees,
+        )
+        h_et = _make_record(
+            "c_et_man",
+            "et",
+            {"n_estimators": 40, "max_depth": 12},
+            bundle_et,
+            _fast_c_preds(bundle_et),
+            feat_time + (time.perf_counter() - t1),
+        )
+        records.append(h_et)
+    elif cfg.get("enable_c_extratrees", False) and len(x_train) >= 60:
+        truncated_stages.append("c_et_man")
+
     ens_records: list[dict[str, Any]] = []
 
     def _build_c_ens(cid: str, weighted_recs: list[tuple[dict[str, Any], float]], mlp_w: float) -> None:
@@ -3961,10 +4793,41 @@ def _race_task_c(
     h_log_d5 = hgb_records.get("c_hgb_log1p_d5")
     h_sqrt_d5 = hgb_records.get("c_hgb_sqrt_d5")
     h_dual = hgb_records.get("c_hgb_dual_tail_d5")
+    h_asym = hgb_records.get("c_hgb_asym_oof_d5")
     h_q42 = hgb_records.get("c_hgb_q42_d5")
     h_iw = hgb_records.get("c_hgb_iw")
     h_log_any = h_log_d5 or h_log
 
+    if h_asym and h_sqrt_d5 and h_q42 and r_man:
+        _build_c_ens(
+            "c_ens_asym_man",
+            [(h_asym, 0.30), (h_sqrt_d5, 0.25), (h_q42, 0.15), (r_man, 0.15)],
+            0.15,
+        )
+    if h_asym and h_dual and h_log_any and r_man:
+        _build_c_ens(
+            "c_ens_asym_dual_guard",
+            [(h_asym, 0.25), (h_dual, 0.25), (h_log_any, 0.10), (r_man, 0.20)],
+            0.20,
+        )
+    if h_asym and h_dual and r_man:
+        _build_c_ens(
+            "c_ens_asym_dual_shield",
+            [(h_asym, 0.25), (h_dual, 0.25), (r_man, 0.25)],
+            0.25,
+        )
+    if h_et and (h_dual or h_d5) and (h_sqrt_d5 or h_log_any) and r_man:
+        _build_c_ens(
+            "c_ens_hgb_et_man",
+            [(h_dual or h_d5, 0.30), (h_et, 0.25), (h_sqrt_d5 or h_log_any, 0.15), (r_man, 0.15)],
+            0.15,
+        )
+    if h_asym and h_et and h_sqrt_d5 and r_man:
+        _build_c_ens(
+            "c_ens_asym_et_man",
+            [(h_asym, 0.30), (h_et, 0.25), (h_sqrt_d5, 0.15), (r_man, 0.15)],
+            0.15,
+        )
     if h_dual and h_sqrt_d5 and h_q42 and r_man:
         _build_c_ens(
             "c_ens_dual_tail_man",
@@ -4014,23 +4877,16 @@ def _race_task_c(
 
     c_oof_res = None
     if (cfg["enable_simplex_opt"] or cfg["enable_c_risk_adjuster"]) and len(hgb_records) >= 2:
-        if is_large_c and cpu_budget_s <= 20.0:
-            oof_cid_list = [
-                "c_hgb_dual_tail_d5",
-                "c_hgb_mse_d5",
-                "c_hgb_sqrt_d5",
-                "c_hgb_log1p_d5" if "c_hgb_log1p_d5" in hgb_specs_map else "c_hgb_log1p",
-            ]
-        else:
-            oof_cid_list = [
-                "c_hgb_dual_tail_d5",
-                "c_hgb_mse_d5",
-                "c_hgb_sqrt_d5",
-                "c_hgb_q42_d5",
-                "c_hgb_log1p_d5" if "c_hgb_log1p_d5" in hgb_specs_map else "c_hgb_log1p",
-            ]
-            if "c_hgb_iw" in hgb_specs_map:
-                oof_cid_list.append("c_hgb_iw")
+        oof_cid_list = [
+            "c_hgb_dual_tail_d5",
+            "c_hgb_asym_oof_d5",
+            "c_hgb_mse_d5",
+            "c_hgb_sqrt_d5",
+            "c_hgb_log1p_d5" if "c_hgb_log1p_d5" in hgb_specs_map else "c_hgb_log1p",
+            "c_hgb_q42_d5",
+        ]
+        if "c_hgb_iw" in hgb_specs_map:
+            oof_cid_list.append("c_hgb_iw")
         prioritized_oof_cids = [cid for cid in oof_cid_list if cid in hgb_specs_map]
         c_oof_res = _compute_c_oof_predictions(
             parent_bundle,
@@ -4048,7 +4904,7 @@ def _race_task_c(
 
     if cfg["enable_simplex_opt"] and len(hgb_records) >= 2 and _remaining_race_s(deadline_mono) > 0.10:
         c_simplex_pool = [
-            rec for rec in (h_dual, h_d5, h_sqrt_d5, h_q42, h_iw, h_log_d5, h_log, r_man)
+            rec for rec in (h_dual, h_asym, h_d5, h_sqrt_d5, h_q42, h_iw, h_log_d5, h_log, r_man)
             if rec is not None
         ]
         oof_mlp_arr = c_oof_res[0] if c_oof_res is not None else None
@@ -4114,6 +4970,7 @@ def _race_task_c(
                 y_train,
                 transformer,
                 x_val,
+                relax_oof_gate=cfg.get("enable_c_oof_risk_relax", True),
             )
             if cal_res is not None:
                 cal_bundle, cal_preds, ra_params = cal_res
@@ -4385,8 +5242,17 @@ def race_candidates(
     t_entry = time.perf_counter()
     cfg = _resolve_phase1_config(phase1_config)
     resolved_shift = shift_info
-    if resolved_shift is None and cfg["enable_iw_drift"]:
-        resolved_shift = unlabeled_covariate_shift(x_tr, x_va, seed=seed)
+    if dataset_key == "A":
+        # SDK 1.0.5 strict compliance: Task A training weights MUST NOT fit on x_va or y_val.
+        if cfg.get("enable_a_train_only_chrono_shift", False) and cfg["enable_iw_drift"]:
+            shift_tf = task_a_aligned_shift_transform if cfg.get("enable_a_aligned_shift", True) else None
+            resolved_shift = train_only_chronological_shift(x_tr, seed=seed, transform_fn=shift_tf)
+        else:
+            resolved_shift = None
+    else:
+        # V19 SDK 1.0.5 zero-gray-zone boundary: B and C NEVER fit training weights on x_va.
+        # Keep caller-provided shift_info (if any) strictly for read-only domain_auc telemetry.
+        resolved_shift = None
     pre_elapsed = time.perf_counter() - t_entry
     eff_budget_s = max(0.25, float(cpu_budget_s) - pre_elapsed)
 
@@ -4416,8 +5282,9 @@ def race_candidates(
             deadline_s=deadline_s, telemetry=telemetry, phase1_config=cfg,
             shift_info=resolved_shift, drift_regime=drift_regime,
         )
-    if telemetry is not None and resolved_shift is not None:
-        telemetry["domain_auc"] = resolved_shift.get("domain_auc")
+    diag_shift = resolved_shift if resolved_shift is not None else shift_info
+    if telemetry is not None and diag_shift is not None:
+        telemetry["domain_auc"] = diag_shift.get("domain_auc")
     return recs
 
 

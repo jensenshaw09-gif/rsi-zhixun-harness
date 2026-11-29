@@ -15,8 +15,8 @@ from .public_regression import PUBLIC_REGRESSION_MIN_ROWS
 from ..executor.hybrid_features import build_pseudo_group_keys
 
 V12_GATE_POLICY = {
-    "schema_version": 4,
-    "mode": "v13_non_inferior_net_gain_entity_guarded",
+    "schema_version": 5,
+    "mode": "v20_non_inferior_net_gain_entity_guarded",
     "a_class_drop_max": POLICY["a_class_drop_max"],
     "b_relative_mae_rise_max": POLICY["b_relative_mae_rise_max"],
     "c_positive_error_p95_absolute_rise_max": POLICY["c_positive_error_p95_absolute_rise_max"],
@@ -25,6 +25,12 @@ V12_GATE_POLICY = {
     "c_low_rul_p95_non_worsening": True,
     "c_low_rul_p95_cond_nasa_slack_max": 0.5,
     "c_low_rul_p95_cond_nasa_drop_min_rel": 0.05,
+    "c_pareto_rescue_min_nasa_drop_rel": 0.12,
+    "c_pareto_rescue_max_rmse_rise_rel": 0.015,
+    "c_pareto_rescue_max_rmse_rise_abs": 0.75,
+    "c_pareto_rescue_major_low_p95_slack_enabled": False,
+    "c_pareto_rescue_require_hetero_min_non_dom_weight": 0.10,
+    "c_pareto_rescue_forbid_residual": True,
     "entity_group_mean_non_worsening": True,
     "entity_rmse_relative_rise_max": 0.25,
     "entity_rmse_absolute_rise_max": 15.0,
@@ -32,6 +38,8 @@ V12_GATE_POLICY = {
     "minimum_ungrouped_regression_rows": PUBLIC_REGRESSION_MIN_ROWS,
     "minimum_class_support": POLICY["minimum_class_support"],
     "static_baseline_floor": True,
+    "strict_keep_on_parse_error": True,
+    "self_blend_exact_reuse": True,
 }
 V12_GATE_SHA256 = hashlib.sha256(
     json.dumps(V12_GATE_POLICY, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -130,6 +138,10 @@ def compute_validation_metrics(
     metrics = regression_metrics(task_id, preds_1d, y_1d)
     if task_id == "C":
         metrics.update(tail_metrics(preds_1d, y_1d))
+        err_c = preds_1d - y_1d
+        pen_c = np.expm1(np.abs(err_c) / np.where(err_c < 0, 13.0, 10.0))
+        metrics["nasa_over_mean"] = float((np.where(err_c > 0.0, pen_c, 0.0) / n).sum())
+        metrics["nasa_under_mean"] = float((np.where(err_c < 0.0, pen_c, 0.0) / n).sum())
     panels = None
     if n >= POLICY["minimum_rows"]:
         panels = [
@@ -237,6 +249,104 @@ def pareto_nasa_rescue_rmse_tol(parent_rmse: float) -> float:
     return min(0.25, 0.005 * float(parent_rmse))
 
 
+PARETO_NASA_RESCUE_REASONS = frozenset({"adopt_pareto_nasa_rescue", "adopt_pareto_major_rescue"})
+
+
+def is_pareto_rescue_reason(reason: str | None) -> bool:
+    """Return True iff the gate primary_reason represents an accepted Task C Pareto NASA rescue."""
+    return str(reason or "") in PARETO_NASA_RESCUE_REASONS
+
+
+def _coarse_component_family(comp_family: str | None) -> str:
+    """Map fine component family names into distinct model-family buckets for heterogeneity checks."""
+    fam = str(comp_family or "").strip().lower()
+    if fam == "base_mlp" or "mlp" in fam:
+        return "mlp"
+    if fam.startswith("hgb"):
+        return "hgb"
+    if fam in ("et", "extratrees", "extra_trees"):
+        return "et"
+    if fam in ("ridge", "logreg", "linear") or fam.startswith("linear"):
+        return "linear"
+    return fam
+
+
+def is_pareto_rescue_eligible_family(
+    family: str | None,
+    candidate_id: str | None = None,
+    *,
+    active_components: list[dict[str, Any]] | None = None,
+    bundle: Any | None = None,
+    min_non_dominant_weight: float = 0.10,
+) -> bool:
+    """Allow Task C Pareto NASA rescue only for true non-residual heterogeneous ensembles.
+
+    When `active_components` or `bundle` is supplied, inspects actual pruned active components
+    and normalized weights, requiring >= 2 distinct coarse model families (e.g. hgb + linear/mlp/et)
+    with combined non-dominant weight >= `min_non_dominant_weight` (default 0.10) and zero residual layers.
+    """
+    fam = str(family or "").strip().lower()
+    cid = str(candidate_id or "").strip().lower()
+    if fam != "ensemble":
+        return False
+    if "resid" in fam or "resid" in cid:
+        return False
+
+    comp_pairs: list[tuple[str, float]] = []
+    if active_components is not None:
+        for item in active_components:
+            if not isinstance(item, dict):
+                continue
+            if item.get("residual"):
+                return False
+            w = float(item.get("weight", 0.0))
+            if w > 0.0:
+                comp_pairs.append((_coarse_component_family(item.get("family")), w))
+    elif bundle is not None and hasattr(bundle, "components"):
+        for comp in getattr(bundle, "components", ()):
+            if getattr(comp, "is_residual", False):
+                return False
+            w = float(getattr(comp, "weight", 0.0))
+            if w > 0.0:
+                comp_pairs.append((_coarse_component_family(getattr(comp, "family", "")), w))
+    else:
+        return True
+
+    if not comp_pairs:
+        return False
+    fam_weights: dict[str, float] = {}
+    for cfam, w in comp_pairs:
+        if not cfam:
+            continue
+        fam_weights[cfam] = fam_weights.get(cfam, 0.0) + w
+    total_w = sum(fam_weights.values())
+    if len(fam_weights) < 2 or total_w <= 0.0:
+        return False
+    non_dominant_share = (total_w - max(fam_weights.values())) / total_w
+    return non_dominant_share >= float(min_non_dominant_weight) - 1e-9
+
+
+def host_primary_gain_ok(
+    task_id: str,
+    parent_primary: float,
+    host_primary: float,
+    *,
+    local_primary: float | None = None,
+    verified_reason: str | None = None,
+) -> bool:
+    """Unified Stage-3 host adoption primary-metric check matching v12_gate rescue semantics."""
+    if task_id == "C" and is_pareto_rescue_reason(verified_reason):
+        if not primary_metric_valid("C", parent_primary) or not primary_metric_valid("C", host_primary):
+            return False
+        pareto_tol = pareto_nasa_rescue_rmse_tol(float(parent_primary))
+        if float(host_primary) > float(parent_primary) + pareto_tol + 1e-9:
+            return False
+        if local_primary is not None and abs(float(host_primary) - float(local_primary)) > 1e-4:
+            return False
+        return True
+    return net_primary_gain(task_id, parent_primary, host_primary)
+
+
 def v12_gate(
     task_id: str,
     parent_eval: dict[str, Any],
@@ -246,6 +356,11 @@ def v12_gate(
     baseline_eval: dict[str, Any] | None = None,
     allow_nasa_tail_slack: bool = False,
     allow_pareto_nasa_rescue: bool = False,
+    allow_pareto_major_low_p95_slack: bool = False,
+    candidate_family: str | None = None,
+    candidate_id: str | None = None,
+    candidate_bundle: Any | None = None,
+    active_components: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """V12 non-inferior protection + net primary gain + baseline floor gate."""
     result: dict[str, Any] = {
@@ -273,8 +388,21 @@ def v12_gate(
     primary_key = "macro_f1" if task_id == "A" else "rmse"
     pareto_rescue_active = False
     pareto_rmse_tol = 0.0
+    effective_pareto_rescue = bool(allow_pareto_nasa_rescue)
+    if effective_pareto_rescue and (
+        candidate_family is not None
+        or candidate_id is not None
+        or candidate_bundle is not None
+        or active_components is not None
+    ):
+        effective_pareto_rescue = is_pareto_rescue_eligible_family(
+            candidate_family,
+            candidate_id,
+            active_components=active_components,
+            bundle=candidate_bundle,
+        )
     if not net_primary_gain(task_id, pm.get(primary_key), cm.get(primary_key)):
-        if task_id == "C" and allow_pareto_nasa_rescue:
+        if task_id == "C" and effective_pareto_rescue:
             p_rmse = pm.get("rmse")
             c_rmse = cm.get("rmse")
             p_nasa = pm.get("nasa_mean")
@@ -370,7 +498,8 @@ def v12_gate(
             p_pgmean = pm.get("pseudo_group_rmse_mean")
             c_pgmean = cm.get("pseudo_group_rmse_mean")
             if _finite_nonneg(p_pgmean) and _finite_nonneg(c_pgmean):
-                pgmean_tol = pareto_rmse_tol + 1e-9 if pareto_rescue_active else max(0.5, 0.01 * float(p_pgmean))
+                base_pg_tol = max(0.5, 0.01 * float(p_pgmean))
+                pgmean_tol = max(pareto_rmse_tol + 1e-9, base_pg_tol) if pareto_rescue_active else base_pg_tol
                 if float(c_pgmean) > float(p_pgmean) + pgmean_tol:
                     result["primary_reason"] = "pseudo_group_mean_regressed"
                     return result
@@ -450,6 +579,15 @@ def v12_gate(
             ):
                 result.update(decision="adopt_candidate", primary_reason="adopt_cond_nasa_tail")
                 return result
+            if (
+                pareto_rescue_active
+                and allow_pareto_major_low_p95_slack
+                and nasa_drop >= max(15_000.0, 0.25 * float(pm["nasa_mean"]))
+                and gp95_non_worse
+                and (float(c_low) - float(p_low)) <= min(1.5, 0.025 * float(p_low)) + 1e-9
+            ):
+                result.update(decision="adopt_candidate", primary_reason="adopt_pareto_major_rescue")
+                return result
             result["primary_reason"] = "c_low_rul_tail_worsened"
             return result
 
@@ -483,8 +621,13 @@ def compact_candidate_table(
     evaluated_candidates: list[dict[str, Any]],
     *,
     max_rows: int = 4,
+    required_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build a compact comparison table of local race candidates for the 27B prompt."""
+    """Build a compact comparison table of local race candidates for the 27B prompt.
+
+    Guarantees that every candidate ID in `required_ids` (if present in `evaluated_candidates`)
+    has a corresponding metric row in the returned table.
+    """
     pm = parent_eval["metrics"]
     eligible = sorted([c for c in evaluated_candidates if c["gate"]["decision"] == "adopt_candidate"],
                       key=lambda c: candidate_rank_key(task_id, c))
@@ -492,8 +635,16 @@ def compact_candidate_table(
                       key=lambda c: candidate_rank_key(task_id, c))
     ordered = eligible[:max_rows] if eligible else rejected[: min(2, max_rows)]
 
+    if required_ids:
+        by_id = {c["candidate_id"]: c for c in evaluated_candidates}
+        included = {c["candidate_id"] for c in ordered}
+        for req_id in required_ids:
+            if req_id not in included and req_id in by_id:
+                ordered.append(by_id[req_id])
+                included.add(req_id)
+
     rows = []
-    for c in ordered[:max_rows]:
+    for c in ordered:
         cm = c["eval"]["metrics"]
         entry: dict[str, Any] = {
             "id": c["candidate_id"],
@@ -516,13 +667,23 @@ def compact_candidate_table(
             if cm.get("group_rmse_mean") is not None:
                 entry["g_mean"] = round(float(cm["group_rmse_mean"]), 2)
         else:
+            d_rmse_val = round(float(cm["rmse"] - pm["rmse"]), 2)
+            p_over = pm.get("nasa_over_mean")
+            c_over = cm.get("nasa_over_mean")
+            p_under = pm.get("nasa_under_mean")
+            c_under = cm.get("nasa_under_mean")
+            p_lp95 = pm.get("low_rul_positive_error_p95")
+            c_lp95 = cm.get("low_rul_positive_error_p95")
             entry.update(
                 rmse=round(float(cm["rmse"]), 2),
-                d_rmse=round(float(cm["rmse"] - pm["rmse"]), 2),
+                d_rmse=d_rmse_val,
+                d_rmse_cycles=d_rmse_val,
                 nasa=round(float(cm["nasa_mean"]), 0),
-                low_p95=(
-                    round(float(cm["low_rul_positive_error_p95"]), 1)
-                    if cm.get("low_rul_positive_error_p95") is not None else None
+                d_nasa_over=round(float(c_over - p_over), 1) if (c_over is not None and p_over is not None) else None,
+                d_nasa_under=round(float(c_under - p_under), 1) if (c_under is not None and p_under is not None) else None,
+                low_p95=round(float(c_lp95), 1) if c_lp95 is not None else None,
+                d_low_rul_p95_cycles=(
+                    round(float(c_lp95 - p_lp95), 2) if (c_lp95 is not None and p_lp95 is not None) else None
                 ),
             )
             if cm.get("group_rmse_mean") is not None:

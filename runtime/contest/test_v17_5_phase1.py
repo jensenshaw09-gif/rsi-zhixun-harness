@@ -492,14 +492,24 @@ class V175Phase1Tests(unittest.TestCase):
                     transform_mode="hgb", coef=p_reg.coef_.copy(), intercept=float(p_reg.intercept_),
                 )],
             )
+            from sklearn.ensemble import ExtraTreesRegressor
+
+            c_targets = np.concatenate([np.full(40, 69.5), np.full(38, 263.6), np.full(2, 135.0)])
+            c_et = ExtraTreesRegressor(n_estimators=8, max_depth=4, random_state=42).fit(x_va_ctrl[:, :2], c_targets)
             save_bundle(parent_b, parent_dir)
             cand_b = HybridBundle(
-                dataset_key="C", task="regression", family="ridge", round_index=2,
+                dataset_key="C", task="regression", family="ensemble", round_index=2,
                 base_mlp=base_c.base_mlp, base_mlp_bytes=base_c.base_mlp_bytes,
-                components=[HybridComponent(
-                    name="c_lin", family="ridge", weight=1.0, estimator=c_reg, transformer=sl_tr,
-                    transform_mode="hgb", coef=c_reg.coef_.copy(), intercept=float(c_reg.intercept_),
-                )],
+                components=[
+                    HybridComponent(
+                        name="c_lin", family="ridge", weight=0.85, estimator=c_reg, transformer=sl_tr,
+                        transform_mode="hgb", coef=c_reg.coef_.copy(), intercept=float(c_reg.intercept_),
+                    ),
+                    HybridComponent(
+                        name="c_et_ctrl", family="et", weight=0.15, estimator=c_et, transformer=sl_tr,
+                        transform_mode="hgb",
+                    ),
+                ],
             )
             p_preds = predict_batch(parent_b, x_va_ctrl)
             c_preds = predict_batch(cand_b, x_va_ctrl)
@@ -511,7 +521,7 @@ class V175Phase1Tests(unittest.TestCase):
             def _fake_race(*args, **kwargs):
                 return [{
                     "candidate_id": "c_pareto_ctrl",
-                    "family": "ridge",
+                    "family": "ensemble",
                     "params": {},
                     "val_preds": c_preds,
                     "train_wall_s": 0.05,
