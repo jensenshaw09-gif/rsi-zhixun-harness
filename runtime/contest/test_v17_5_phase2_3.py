@@ -116,11 +116,13 @@ class V175Phase2And3Tests(unittest.TestCase):
         self.assertNotIn("a_lr_iw", {r["candidate_id"] for r in recs_a_low})
 
         rows_a_va_hi = _make_dummy_a_rows(60, seed=13)
-        for r in rows_a_va_hi:
-            r["inputs"]["features"] = [v + 3.0 for v in r["inputs"]["features"]]
+        x_a_tr_hi = x_a_tr.copy()
+        split_i = int(len(x_a_tr_hi) * 0.70)
+        x_a_tr_hi[split_i:] = x_a_tr_hi[split_i:] + 3.0
         x_a_va_hi, y_a_va_hi, *_ = extract_dataset("A", rows_a_va_hi)
         recs_a_hi = race_candidates(
-            "A", 1, base_a, x_a_tr, y_a_tr, None, x_a_va_hi, y_a_va_hi, cpu_budget_s=10.0, seed=42,
+            "A", 1, base_a, x_a_tr_hi, y_a_tr, None, x_a_va_hi, y_a_va_hi, cpu_budget_s=10.0, seed=42,
+            phase1_config={"enable_a_train_only_chrono_shift": True},
         )
         self.assertIn("a_lr_iw", {r["candidate_id"] for r in recs_a_hi})
         rec_a_iw = next(r for r in recs_a_hi if r["candidate_id"] == "a_lr_iw")
@@ -176,7 +178,8 @@ class V175Phase2And3Tests(unittest.TestCase):
 
         recs = race_candidates("B", 1, base_b, x_tr, y_tr, None, x_va, y_va, cpu_budget_s=12.0, seed=42)
         by_id = {r["candidate_id"]: r for r in recs}
-        for cid in ("b_dimless_sqrt_gdro", "b_pure_dimless_sqrt", "b_dimless_sqrt_iw", "b_ens_simplex"):
+        self.assertNotIn("b_dimless_sqrt_iw", by_id)
+        for cid in ("b_dimless_sqrt_gdro", "b_pure_dimless_sqrt", "b_ens_simplex"):
             self.assertIn(cid, by_id)
             b = by_id[cid]["model_obj"]
             self.assertLessEqual(len(b.components), MAX_COMPONENTS)

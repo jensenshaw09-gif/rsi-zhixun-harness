@@ -18,13 +18,15 @@ import numpy as np
 
 from trainer_harness.evaluation.api import CLASSES, POLICY, primary_metric_valid
 from trainer_harness.evaluation.v12_gate import (
+    V12_GATE_POLICY,
     V12_GATE_SHA256,
     candidate_rank_key,
     compact_candidate_table,
     compute_validation_metrics,
+    host_primary_gain_ok,
+    is_pareto_rescue_eligible_family,
     meets_baseline_floor,
     net_primary_gain,
-    pareto_nasa_rescue_rmse_tol,
     v12_gate,
 )
 from trainer_harness.executor.checkpoint import BASELINES, sha256
@@ -32,10 +34,13 @@ from trainer_harness.executor.hybrid_features import (
     build_pseudo_group_keys,
     extract_dataset,
     feature_drift_summary,
+    task_a_aligned_shift_transform,
+    train_only_chronological_shift,
     unlabeled_covariate_shift,
 )
 from trainer_harness.executor.hybrid_models import (
     BASE_CHECKPOINT_FILENAME,
+    DEFAULT_PHASE1_CONFIG,
     HYBRID_MODEL_FILENAME,
     HybridBundle,
     HybridComponent,
@@ -72,12 +77,48 @@ ITERATION_STATE_FILE = "contest-iterations.json"
 ITERATION_UPLOAD_RESERVE = 10
 POST_RACE_RESERVE_MAX = 22.0
 RACE_BUDGET_NORMAL_CAP = 16.0
-RACE_BUDGET_REFRESH_CAP = 8.0
+RACE_BUDGET_REFRESH_CAP = 14.0
 RACE_BUDGET_OFFICIAL_NORMAL_CAP = 32.0
 RACE_BUDGET_OFFICIAL_REFRESH_CAP = 20.0
+RACE_BUDGET_48S_LARGE_C_CAP = 4.8
+RACE_BUDGET_60S_LARGE_CAP = 7.8
+EFFECTIVE_POLICY_SHA256 = hashlib.sha256(
+    json.dumps(
+        {
+            "version": "v20",
+            "gate_policy": V12_GATE_POLICY,
+            "phase1_config": DEFAULT_PHASE1_CONFIG,
+            "budgets": {
+                "post_race_reserve_max": POST_RACE_RESERVE_MAX,
+                "normal_cap": RACE_BUDGET_NORMAL_CAP,
+                "refresh_cap": RACE_BUDGET_REFRESH_CAP,
+                "official_normal_cap": RACE_BUDGET_OFFICIAL_NORMAL_CAP,
+                "official_refresh_cap": RACE_BUDGET_OFFICIAL_REFRESH_CAP,
+                "c_48s_large_cap": RACE_BUDGET_48S_LARGE_C_CAP,
+                "large_60s_cap": RACE_BUDGET_60S_LARGE_CAP,
+            },
+            "c_large_n_iter": 55,
+            "c_large_n_iter_d5": 72,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+).hexdigest()
 BLEND_REFINEMENT_ALPHAS = (0.9, 0.85, 0.8, 0.65, 0.55, 0.35, 0.30, 0.25, 0.15, 0.08)
 COMPLEMENT_BLEND_ALPHAS = (0.50, 0.35, 0.25, 0.15, 0.08, 0.04)
-CROSS_BLEND_ALPHAS = (0.35, 0.25, 0.15)
+CROSS_BLEND_ALPHAS = (0.50, 0.35, 0.25, 0.15)
+TASK_C_UNIT_GUARDRAIL = (
+    " Task C units: RMSE & low_rul_p95 are RUL errors in cycles (NOT ms latency); "
+    "NASA_over (pred>y) & NASA_under (pred<y) are asymmetric RUL error penalties (NOT inference cost); "
+    "negative deltas mean improvement."
+)
+TASK_C_METRIC_UNITS = {
+    "d_rmse_cycles": "ΔRMSE (cycles), lower is better",
+    "d_nasa_over": "ΔNASA_over (overestimation RUL error penalty, pred>y, NOT inference cost, lower is better)",
+    "d_nasa_under": "ΔNASA_under (underestimation RUL error penalty, pred<y, NOT inference cost, lower is better)",
+    "d_low_rul_p95_cycles": "Δlow_RUL_P95 (cycles error for y<105, NOT ms latency, lower is better)",
+}
 
 
 def _post_race_reserve(wall_limit: float) -> float:
@@ -130,19 +171,39 @@ def _parent(rnd):
             file=sys.stderr,
         )
 
+    hybrid_declared = HYBRID_MODEL_FILENAME in resolved
     try:
         bundle = load_bundle(rnd.dataset_key, parent_dir, baseline_dir=BASELINE_ROOT)
     except (ValueError, KeyError, TypeError, AttributeError, EOFError, OSError, pickle.UnpicklingError) as exc:
         if rnd.round_index == 1:
             raise
+        if hybrid_declared:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            print(
+                f"warning: failed to load declared hybrid parent bundle ({err_msg}); "
+                f"will keep parent safely instead of racing against degraded checkpoint.npz",
+                file=sys.stderr,
+            )
+            identity = {
+                "sha256": ckpt_sha,
+                "bundle_sha256": b_sha,
+                "checkpoint_paths": paths,
+                "epochs": 0,
+                "steps": 0,
+                "family": "unreadable_hybrid",
+                "is_plain_base_mlp": False,
+                "parent_degraded": True,
+                "parent_load_error": err_msg,
+            }
+            return parent_dir, None, identity
         print(
-            f"warning: failed to load hybrid bundle ({type(exc).__name__}: {exc}); "
-            f"falling back to base checkpoint.npz",
+            f"warning: failed to load undeclared hybrid file ({type(exc).__name__}: {exc}); "
+            f"loading declared checkpoint.npz",
             file=sys.stderr,
         )
         bundle = load_bundle(rnd.dataset_key, ckpt_path, baseline_dir=BASELINE_ROOT)
     # Only trust hybrid_model.pkl if it was declared in checkpoint_paths and verified above.
-    if not bundle.is_plain_base_mlp and HYBRID_MODEL_FILENAME not in resolved:
+    if not bundle.is_plain_base_mlp and not hybrid_declared:
         bundle = load_bundle(rnd.dataset_key, ckpt_path, baseline_dir=BASELINE_ROOT)
 
     identity = {
@@ -197,7 +258,7 @@ def _extract_group_keys(meta_list, dataset):
     return keys if len(set(keys)) >= 2 else None
 
 
-def _split_sha256(path_hint, ids, y):
+def _split_sha256(path_hint, ids, y, *, x=None, group_keys=None):
     if isinstance(path_hint, (str, Path)):
         p = Path(path_hint)
         if p.is_file():
@@ -206,6 +267,13 @@ def _split_sha256(path_hint, ids, y):
     for sid, val in zip(ids, y.tolist(), strict=True):
         h.update(_encode([sid, val]).encode("utf-8"))
         h.update(b"\n")
+    if x is not None:
+        arr = np.ascontiguousarray(np.asarray(x, dtype=np.float64))
+        h.update(f"x:{arr.shape}:".encode("utf-8"))
+        h.update(arr.tobytes())
+    if group_keys is not None:
+        h.update(b"groups:")
+        h.update(_encode(list(group_keys)).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -221,7 +289,10 @@ def _load_splits(rnd):
         x_tr, y_tr, tr_ids, tr_meta = extract_dataset(
             dataset, train_rows, require_answer=True, deduplicate_ids=True
         )
-        tr_sha = _split_sha256(getattr(rnd.data, "train_path", None), tr_ids, y_tr)
+        tr_group_keys = _extract_group_keys(tr_meta, dataset)
+        tr_sha = _split_sha256(
+            getattr(rnd.data, "train_path", None), tr_ids, y_tr, x=x_tr, group_keys=tr_group_keys
+        )
 
     val_rows = list(rnd.data.validation_rows())
     if not val_rows:
@@ -231,7 +302,10 @@ def _load_splits(rnd):
         va_sha = hashlib.sha256(b"").hexdigest()
     else:
         x_va, y_va, va_ids, va_meta = extract_dataset(dataset, val_rows, require_answer=True)
-        va_sha = _split_sha256(getattr(rnd.data, "validation_path", None), va_ids, y_va)
+        va_group_keys_raw = _extract_group_keys(va_meta, dataset)
+        va_sha = _split_sha256(
+            getattr(rnd.data, "validation_path", None), va_ids, y_va, x=x_va, group_keys=va_group_keys_raw
+        )
 
     if tr_ids and va_ids:
         va_id_set = set(va_ids)
@@ -252,7 +326,9 @@ def _load_splits(rnd):
                 y_tr = y_tr[keep_idx]
                 tr_ids = [tr_ids[idx] for idx in keep_idx]
                 tr_meta = [tr_meta[idx] for idx in keep_idx]
-                tr_sha = _split_sha256(None, tr_ids, y_tr)
+                tr_sha = _split_sha256(
+                    None, tr_ids, y_tr, x=x_tr, group_keys=_extract_group_keys(tr_meta, dataset)
+                )
 
     if dataset == "A":
         tr_support = {CLASSES[i]: int(np.sum(y_tr == i)) for i in range(len(CLASSES))}
@@ -362,7 +438,88 @@ def _validate_mounted_state(rnd, path, expected, run_id):
     return state
 
 
-def _iteration_progress(rnd, root, history):
+def _restore_history_last_race(rnd, history, expected_parent_bundle_sha=None):
+    """Recover the latest valid race snapshot from trusted history (upload or non-upload rounds).
+
+    Validates bundle SHA against the current parent bundle when available; returns None conservatively
+    if history is incomplete or inconsistent with the active parent.
+    """
+    candidates = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        configuration = entry.get("configuration")
+        if not isinstance(configuration, dict):
+            continue
+        iteration = configuration.get("iteration")
+        if not isinstance(iteration, dict):
+            continue
+
+        snap = iteration.get("last_race")
+        if isinstance(snap, dict):
+            r_idx = snap.get("round_index")
+            if (
+                type(r_idx) is int
+                and 0 < r_idx < rnd.round_index
+                and _is_hex64(snap.get("result_bundle_sha256"))
+                and _is_hex64(snap.get("train_sha256"))
+                and _is_hex64(snap.get("validation_sha256"))
+            ):
+                try:
+                    _encode(snap)
+                    candidates.append((r_idx, dict(snap)))
+                    continue
+                except (TypeError, ValueError):
+                    pass
+
+        # Backward-compatible recovery from legacy measured history entries (V18.6/V19/V19.5)
+        if iteration.get("status") == "measured" and isinstance(iteration.get("candidate"), dict):
+            exp = iteration["candidate"]
+            r_idx = exp.get("round")
+            if (
+                type(r_idx) is int
+                and 0 < r_idx < rnd.round_index
+                and _is_hex64(exp.get("parent_sha256"))
+                and _is_hex64(exp.get("candidate_sha256"))
+                and _is_hex64(exp.get("train_sha256"))
+                and _is_hex64(exp.get("validation_sha256"))
+            ):
+                adopted = (
+                    isinstance(exp.get("candidate_id"), str)
+                    and exp.get("selected_artifact_id") == exp.get("candidate_id")
+                )
+                result_sha = exp["candidate_sha256"] if adopted else exp["parent_sha256"]
+                metrics_after = (exp.get("candidate_metrics") if adopted else exp.get("parent_metrics")) or {}
+                if not isinstance(metrics_after, dict):
+                    metrics_after = {}
+                rebuilt = {
+                    "round_index": r_idx,
+                    "result_bundle_sha256": result_sha,
+                    "train_sha256": exp["train_sha256"],
+                    "train_rows": int(exp.get("training_rows") or iteration.get("training_rows") or 0),
+                    "validation_sha256": exp["validation_sha256"],
+                    "validation_rows": int(iteration.get("validation_rows") or 0),
+                    "released_entity_signatures": list(exp.get("released_entity_signatures") or []),
+                    "parent_nasa": metrics_after.get("nasa_mean"),
+                    "parent_low_rul_p95": metrics_after.get("low_rul_positive_error_p95"),
+                    "parent_group_rmse_max": metrics_after.get("group_rmse_max"),
+                }
+                try:
+                    _encode(rebuilt)
+                    candidates.append((r_idx, rebuilt))
+                except (TypeError, ValueError):
+                    pass
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    latest = candidates[-1][1]
+    if expected_parent_bundle_sha and latest.get("result_bundle_sha256") != expected_parent_bundle_sha:
+        return None
+    return latest
+
+
+def _iteration_progress(rnd, root, history, *, expected_parent_bundle_sha=None):
     directory = root / "iteration-state"
     source = Path(rnd.state_path) if rnd.state_path else None
     if source is not None and not source.exists() and not source.is_symlink():
@@ -374,8 +531,15 @@ def _iteration_progress(rnd, root, history):
     expected = {"schema": 1, "dataset_key": rnd.dataset_key}
     if not path.exists():
         records = _restore_history_experiments(rnd, history) if rnd.round_index > 1 else []
-        origin = "history" if records else "initial" if rnd.round_index == 1 else "missing"
+        last_race = (
+            _restore_history_last_race(rnd, history, expected_parent_bundle_sha=expected_parent_bundle_sha)
+            if rnd.round_index > 1
+            else None
+        )
+        origin = "history" if (records or last_race) else "initial" if rnd.round_index == 1 else "missing"
         state = dict(expected, run_id=run_id, experiments=records)
+        if last_race is not None:
+            state["last_race"] = last_race
         if rnd.round_index == 1:
             state["baseline_artifact_id"] = rnd.parent.artifact_id
         return path, state, origin
@@ -402,12 +566,19 @@ def _iteration_progress(rnd, root, history):
             file=sys.stderr,
         )
         records = _restore_history_experiments(rnd, history) if rnd.round_index > 1 else []
+        last_race = (
+            _restore_history_last_race(rnd, history, expected_parent_bundle_sha=expected_parent_bundle_sha)
+            if rnd.round_index > 1
+            else None
+        )
         state = dict(expected, run_id=run_id, experiments=records)
+        if last_race is not None:
+            state["last_race"] = last_race
         if preserved_baseline_id is not None:
             state["baseline_artifact_id"] = preserved_baseline_id
         elif rnd.round_index == 1:
             state["baseline_artifact_id"] = rnd.parent.artifact_id
-        origin = "recovered_history" if records else "recovered_reset"
+        origin = "recovered_history" if (records or last_race) else "recovered_reset"
         return path, state, origin
 
 
@@ -703,6 +874,47 @@ def compute_drift_profile(
     }
 
 
+def _gate_candidate_eval(
+    dataset: str,
+    parent_eval: dict[str, Any],
+    cand_eval: dict[str, Any],
+    *,
+    entity_count: int | None,
+    baseline_eval: dict[str, Any] | None,
+    candidate_family: str | None,
+    candidate_id: str | None = None,
+    candidate_bundle: Any | None = None,
+    active_components: list[dict[str, Any]] | None = None,
+    allow_cond_nasa_tail: bool = False,
+    allow_pareto_nasa_rescue: bool = False,
+) -> dict[str, Any]:
+    """Unified protection gate used identically across screening, disk-reload verification, and host adoption."""
+    fam = str(candidate_family or "")
+    cid = str(candidate_id or "")
+    cond_slack = bool(allow_cond_nasa_tail) and ("resid" not in fam) and ("resid" not in cid)
+    pareto_ok = (
+        bool(allow_pareto_nasa_rescue)
+        and dataset == "C"
+        and is_pareto_rescue_eligible_family(
+            fam, cid, active_components=active_components, bundle=candidate_bundle
+        )
+    )
+    return v12_gate(
+        dataset,
+        parent_eval,
+        cand_eval,
+        entity_count=entity_count,
+        baseline_eval=baseline_eval,
+        allow_nasa_tail_slack=cond_slack,
+        allow_pareto_nasa_rescue=pareto_ok,
+        allow_pareto_major_low_p95_slack=False,
+        candidate_family=fam,
+        candidate_id=cid,
+        candidate_bundle=candidate_bundle,
+        active_components=active_components,
+    )
+
+
 def _evaluate_and_refine_candidates(
     dataset,
     parent_bundle,
@@ -717,10 +929,8 @@ def _evaluate_and_refine_candidates(
     pseudo_group_keys=None,
     allow_cond_nasa_tail=False,
     allow_pareto_nasa_rescue=False,
+    deadline_s=None,
 ):
-    def _slack_allowed(family_name):
-        return bool(allow_cond_nasa_tail) and "resid" not in str(family_name or "")
-
     if group_keys is None and pseudo_group_keys is None and dataset in ("B", "C") and len(x_va) >= 64:
         pseudo_group_keys = build_pseudo_group_keys(dataset, x_va, y_val, seed=SEED)
 
@@ -738,13 +948,16 @@ def _evaluate_and_refine_candidates(
             group_keys=group_keys,
             pseudo_group_keys=pseudo_group_keys,
         )
-        decision = v12_gate(
+        decision = _gate_candidate_eval(
             dataset,
             parent_eval,
             ev,
             entity_count=entity_count,
             baseline_eval=baseline_eval,
-            allow_nasa_tail_slack=_slack_allowed(cand.get("family")),
+            candidate_family=cand.get("family"),
+            candidate_id=cid,
+            candidate_bundle=cand.get("model_obj"),
+            allow_cond_nasa_tail=allow_cond_nasa_tail,
             allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
         )
         evaluated.append({**cand, "eval": ev, "gate": decision})
@@ -778,8 +991,28 @@ def _evaluate_and_refine_candidates(
         *((cand, BLEND_REFINEMENT_ALPHAS) for cand in improving_raw[:3]),
         *((cand, COMPLEMENT_BLEND_ALPHAS) for cand in complementary_raw),
     ]
+    if dataset == "C":
+        included_refine_ids = {cand["candidate_id"] for cand, _ in refine_specs}
+        nasa_hetero_ens = sorted(
+            (
+                c for c in unblended_pool
+                if c["candidate_id"] not in included_refine_ids
+                and is_pareto_rescue_eligible_family(
+                    c.get("family"), c.get("candidate_id"), bundle=c.get("model_obj")
+                )
+            ),
+            key=lambda c: (
+                float(c["eval"]["metrics"].get("nasa_mean", float("inf"))),
+                float(c["eval"]["metrics"]["rmse"]),
+                c["candidate_id"],
+            ),
+        )[:2]
+        for cand in nasa_hetero_ens:
+            refine_specs.append((cand, COMPLEMENT_BLEND_ALPHAS))
 
-    # Dual-candidate cross-blend (best RMSE x best NASA) for Task C when singletons hit Pareto trade-offs
+    # Dual-candidate cross-blend (best RMSE x best NASA) for Task C when singletons hit Pareto trade-offs.
+    # V19: Give Top-2 most complementary cross-blend finalists (including alpha=0.50) a real blend_bundles
+    # assembly + prediction re-evaluation budget BEFORE final ranking (zero extra tree retraining).
     if dataset == "C" and len(unblended_pool) >= 2:
         best_rmse_u = min(unblended_pool, key=lambda c: float(c["eval"]["metrics"]["rmse"]))
         by_nasa = sorted(
@@ -791,8 +1024,62 @@ def _evaluate_and_refine_candidates(
             for cand_n in by_nasa[:2]
             if cand_n["candidate_id"] != best_rmse_u["candidate_id"]
         ]
+        real_assembly_queue: list[tuple[tuple[Any, ...], bool, dict[str, Any], dict[str, Any], float, str, bool]] = []
+        assembled_cross_ids: set[str] = set()
+
+        def _assemble_and_eval_cross(
+            cand_a: dict[str, Any],
+            cand_b: dict[str, Any],
+            alpha: float,
+            cid: str,
+            cross_cond_tail: bool,
+        ) -> bool:
+            nonlocal best_eligible
+            if cid in seen_ids or cid in assembled_cross_ids:
+                return False
+            assembled_cross_ids.add(cid)
+            blended_cross = blend_bundles(cand_a["model_obj"], cand_b["model_obj"], alpha, candidate_id=cid)
+            cross_preds = predict_batch(blended_cross, x_va)
+            ev = compute_validation_metrics(
+                dataset, cross_preds, y_val, group_keys=group_keys, pseudo_group_keys=pseudo_group_keys
+            )
+            decision = _gate_candidate_eval(
+                dataset,
+                parent_eval,
+                ev,
+                entity_count=entity_count,
+                baseline_eval=baseline_eval,
+                candidate_family=blended_cross.family,
+                candidate_id=cid,
+                candidate_bundle=blended_cross,
+                allow_cond_nasa_tail=cross_cond_tail,
+                allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
+            )
+            if decision["decision"] != "adopt_candidate":
+                return False
+            seen_ids.add(cid)
+            entry = {
+                "candidate_id": cid,
+                "family": "ensemble",
+                "params": {"a": cand_a["candidate_id"], "b": cand_b["candidate_id"], "alpha": alpha, "anchor": "parent"},
+                "val_preds": cross_preds,
+                "train_wall_s": 0.001,
+                "model_obj": blended_cross,
+                "eval": ev,
+                "gate": decision,
+            }
+            evaluated.append(entry)
+            if best_eligible is None or candidate_rank_key(dataset, entry) < candidate_rank_key(dataset, best_eligible):
+                best_eligible = entry
+                return True
+            return False
+
         for cand_a, cand_b in cross_pairs:
-            cross_slack = _slack_allowed(cand_a.get("family")) and _slack_allowed(cand_b.get("family"))
+            cross_cond_tail = (
+                bool(allow_cond_nasa_tail)
+                and ("resid" not in str(cand_a.get("family") or ""))
+                and ("resid" not in str(cand_b.get("family") or ""))
+            )
             for alpha in CROSS_BLEND_ALPHAS:
                 cid = f"{cand_a['candidate_id']}_x_{cand_b['candidate_id']}_a{int(round(alpha * 100))}"
                 if cid in seen_ids:
@@ -801,60 +1088,62 @@ def _evaluate_and_refine_candidates(
                 fast_ev = compute_validation_metrics(
                     dataset, fast_preds, y_val, group_keys=group_keys, pseudo_group_keys=pseudo_group_keys
                 )
-                fast_dec = v12_gate(
+                fast_dec = _gate_candidate_eval(
                     dataset,
                     parent_eval,
                     fast_ev,
                     entity_count=entity_count,
                     baseline_eval=baseline_eval,
-                    allow_nasa_tail_slack=cross_slack,
+                    candidate_family="ensemble",
+                    candidate_id=cid,
+                    allow_cond_nasa_tail=cross_cond_tail,
                     allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
+                )
+                fast_rank = candidate_rank_key(dataset, {"candidate_id": cid, "eval": fast_ev})
+                real_assembly_queue.append(
+                    (fast_rank, math.isclose(alpha, 0.50, abs_tol=1e-6), cand_a, cand_b, alpha, cid, cross_cond_tail)
                 )
                 if fast_dec["decision"] != "adopt_candidate":
                     continue
-                if best_eligible is not None and (
-                    candidate_rank_key(dataset, {"candidate_id": cid, "eval": fast_ev})
-                    >= candidate_rank_key(dataset, best_eligible)
-                ):
+                if best_eligible is not None and fast_rank >= candidate_rank_key(dataset, best_eligible):
                     continue
-                blended_cross = blend_bundles(cand_a["model_obj"], cand_b["model_obj"], alpha, candidate_id=cid)
-                cross_preds = predict_batch(blended_cross, x_va)
-                ev = compute_validation_metrics(
-                    dataset, cross_preds, y_val, group_keys=group_keys, pseudo_group_keys=pseudo_group_keys
-                )
-                decision = v12_gate(
-                    dataset,
-                    parent_eval,
-                    ev,
-                    entity_count=entity_count,
-                    baseline_eval=baseline_eval,
-                    allow_nasa_tail_slack=cross_slack and ("resid" not in blended_cross.family),
-                    allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
-                )
-                if decision["decision"] != "adopt_candidate":
-                    continue
-                cand_entry_preview = {"candidate_id": cid, "eval": ev}
-                if best_eligible is None or candidate_rank_key(dataset, cand_entry_preview) < candidate_rank_key(
-                    dataset, best_eligible
-                ):
-                    seen_ids.add(cid)
-                    entry = {
-                        "candidate_id": cid,
-                        "family": "ensemble",
-                        "params": {"a": cand_a["candidate_id"], "b": cand_b["candidate_id"], "alpha": alpha, "anchor": "parent"},
-                        "val_preds": cross_preds,
-                        "train_wall_s": 0.001,
-                        "model_obj": blended_cross,
-                        "eval": ev,
-                        "gate": decision,
-                    }
-                    evaluated.append(entry)
-                    best_eligible = entry
+                if deadline_s is not None and time.monotonic() >= deadline_s:
+                    break
+                if _assemble_and_eval_cross(cand_a, cand_b, alpha, cid, cross_cond_tail):
                     break
 
+        # Re-evaluate Top-2 most complementary cross-blend finalists (always prioritizing 50/50 + best fast-ranked)
+        # using real blend_bundles assembly so pruning/weight-normalization gains are never missed.
+        if real_assembly_queue:
+            remaining_q = [item for item in real_assembly_queue if item[5] not in assembled_cross_ids]
+            finalists: list[tuple[tuple[Any, ...], bool, dict[str, Any], dict[str, Any], float, str, bool]] = []
+            half_candidates = sorted((item for item in remaining_q if item[1]), key=lambda item: item[0])
+            if half_candidates:
+                finalists.append(half_candidates[0])
+            for item in sorted(remaining_q, key=lambda item: item[0]):
+                if len(finalists) >= 2:
+                    break
+                if item[5] not in {f[5] for f in finalists}:
+                    finalists.append(item)
+            for _, _, cand_a, cand_b, alpha, cid, cross_cond_tail in finalists[:2]:
+                if deadline_s is not None and time.monotonic() >= deadline_s:
+                    break
+                _assemble_and_eval_cross(cand_a, cand_b, alpha, cid, cross_cond_tail)
+
     for base_cand, alpha_grid in refine_specs:
-        cand_slack = _slack_allowed(base_cand.get("family"))
+        if deadline_s is not None and time.monotonic() >= deadline_s:
+            break
+        base_cond_tail = bool(allow_cond_nasa_tail) and ("resid" not in str(base_cand.get("family") or ""))
+        base_pareto_ok = (
+            bool(allow_pareto_nasa_rescue)
+            and dataset == "C"
+            and is_pareto_rescue_eligible_family(
+                base_cand.get("family"), base_cand.get("candidate_id"), bundle=base_cand.get("model_obj")
+            )
+        )
         for alpha in alpha_grid:
+            if deadline_s is not None and time.monotonic() >= deadline_s:
+                break
             cid = f"{base_cand['candidate_id']}_p{int(round(alpha * 100))}"
             if cid in seen_ids:
                 continue
@@ -862,14 +1151,16 @@ def _evaluate_and_refine_candidates(
             fast_ev = compute_validation_metrics(
                 dataset, fast_preds, y_val, group_keys=group_keys, pseudo_group_keys=pseudo_group_keys
             )
-            fast_decision = v12_gate(
+            fast_decision = _gate_candidate_eval(
                 dataset,
                 parent_eval,
                 fast_ev,
                 entity_count=entity_count,
                 baseline_eval=baseline_eval,
-                allow_nasa_tail_slack=cand_slack,
-                allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
+                candidate_family="ensemble",
+                candidate_id=cid,
+                allow_cond_nasa_tail=base_cond_tail,
+                allow_pareto_nasa_rescue=base_pareto_ok,
             )
             if fast_decision["decision"] != "adopt_candidate":
                 continue
@@ -886,14 +1177,17 @@ def _evaluate_and_refine_candidates(
             ev = compute_validation_metrics(
                 dataset, blend_preds, y_val, group_keys=group_keys, pseudo_group_keys=pseudo_group_keys
             )
-            decision = v12_gate(
+            decision = _gate_candidate_eval(
                 dataset,
                 parent_eval,
                 ev,
                 entity_count=entity_count,
                 baseline_eval=baseline_eval,
-                allow_nasa_tail_slack=cand_slack and ("resid" not in blended_bundle.family),
-                allow_pareto_nasa_rescue=allow_pareto_nasa_rescue,
+                candidate_family=blended_bundle.family,
+                candidate_id=cid,
+                candidate_bundle=blended_bundle,
+                allow_cond_nasa_tail=base_cond_tail,
+                allow_pareto_nasa_rescue=base_pareto_ok,
             )
             if decision["decision"] != "adopt_candidate":
                 continue
@@ -956,9 +1250,48 @@ def _compact_metrics_for_prompt(dataset, ev):
         out["g_max"] = round(float(m["group_rmse_max"]), 2)
     if dataset == "C":
         out["nasa"] = round(float(m["nasa_mean"]), 0)
+        if m.get("nasa_over_mean") is not None:
+            out["nasa_over"] = round(float(m["nasa_over_mean"]), 1)
+        if m.get("nasa_under_mean") is not None:
+            out["nasa_under"] = round(float(m["nasa_under_mean"]), 1)
         if m.get("low_rul_positive_error_p95") is not None:
             out["low_p95"] = round(float(m["low_rul_positive_error_p95"]), 1)
     return out
+
+
+def _factual_metric_summary(dataset: str, chosen_id: str, parent_eval: dict[str, Any], cand_eval: dict[str, Any]) -> str:
+    """Build a deterministic factual metric-comparison summary directly from measured numbers."""
+    pm = parent_eval["metrics"]
+    cm = cand_eval["metrics"]
+    if dataset == "A":
+        p_f1, c_f1 = float(pm["macro_f1"]), float(cm["macro_f1"])
+        p_acc, c_acc = float(pm["accuracy"]), float(cm["accuracy"])
+        return (
+            f"{chosen_id}: macro_f1 {p_f1:.4f}->{c_f1:.4f} ({c_f1 - p_f1:+.4f}), "
+            f"accuracy {p_acc:.4f}->{c_acc:.4f} ({c_acc - p_acc:+.4f})"
+        )
+    if dataset == "B":
+        p_r, c_r = float(pm["rmse"]), float(cm["rmse"])
+        p_m, c_m = float(pm["mae"]), float(cm["mae"])
+        return (
+            f"{chosen_id}: RMSE {p_r:.2f}->{c_r:.2f} ({c_r - p_r:+.2f} min), "
+            f"MAE {p_m:.2f}->{c_m:.2f} ({c_m - p_m:+.2f} min)"
+        )
+    p_r, c_r = float(pm["rmse"]), float(cm["rmse"])
+    p_n, c_n = float(pm["nasa_mean"]), float(cm["nasa_mean"])
+    parts = [
+        f"{chosen_id}: RMSE {p_r:.2f}->{c_r:.2f} ({c_r - p_r:+.2f} cycles)",
+        f"NASA {p_n:.1f}->{c_n:.1f} ({c_n - p_n:+.1f})",
+    ]
+    if pm.get("nasa_over_mean") is not None and cm.get("nasa_over_mean") is not None:
+        parts.append(
+            f"NASA_over {float(cm['nasa_over_mean']) - float(pm['nasa_over_mean']):+.1f}, "
+            f"NASA_under {float(cm['nasa_under_mean']) - float(pm['nasa_under_mean']):+.1f}"
+        )
+    if pm.get("low_rul_positive_error_p95") is not None and cm.get("low_rul_positive_error_p95") is not None:
+        p_lp, c_lp = float(pm["low_rul_positive_error_p95"]), float(cm["low_rul_positive_error_p95"])
+        parts.append(f"low_RUL_P95 {p_lp:.2f}->{c_lp:.2f} ({c_lp - p_lp:+.2f} cycles)")
+    return ", ".join(parts)
 
 
 def _single_skip_round(rnd, progress, skip_code, skip_reason, context_extra=None):
@@ -993,7 +1326,9 @@ def train(rnd):
     with tempfile.TemporaryDirectory(prefix="contest-round-", dir=WORKSPACE) as directory:
         root = Path(directory)
         x_tr, y_tr, tr_meta, training, x_va, y_va, va_meta, selection = _load_splits(rnd)
-        path, state, state_source = _iteration_progress(rnd, root, history)
+        path, state, state_source = _iteration_progress(
+            rnd, root, history, expected_parent_bundle_sha=identity["bundle_sha256"]
+        )
         attempts = state["experiments"]
         progress = (
             path,
@@ -1008,8 +1343,36 @@ def train(rnd):
                 "validation_missing_entity_rows": selection["missing_entity_rows"],
                 "validation_sha256": selection["sha256"],
                 "previous_candidate_id": attempts[-1]["candidate_id"] if attempts else None,
+                "gate_config_sha256": V12_GATE_SHA256,
+                "effective_policy_sha256": EFFECTIVE_POLICY_SHA256,
             },
         )
+
+        if parent_bundle is None or identity.get("parent_load_error"):
+            err_msg = str(identity.get("parent_load_error") or "hybrid parent load failed")
+            progress[2]["parent_load_error"] = err_msg
+            progress[2]["decision_receipt"] = {
+                "raw_model_decision": "keep",
+                "parse_status": "skipped_parent_load_failed",
+                "fallback_used": False,
+                "raw_evidence_refs": [],
+                "evidence_refs": [],
+                "trained": False,
+                "uploaded_for_measurement": False,
+                "quota_probe": False,
+                "reload_gate_passed": None,
+                "host_adopted": False,
+            }
+            return _single_skip_round(
+                rnd,
+                progress,
+                "parent_hybrid_load_failed",
+                f"声明的混合父产物加载失败（{err_msg}），安全保留原父产物并跳过赛马。",
+                context_extra={
+                    "parent_load_error": err_msg,
+                    "parent_bundle_sha256": identity["bundle_sha256"],
+                },
+            )
 
         if task == "classification":
             coverage = all(
@@ -1088,11 +1451,25 @@ def train(rnd):
         effective_race_budget, race_deadline_s, reserved_post_race = _compute_race_window(
             wall_limit, remaining_now, is_refresh_round
         )
-        if wall_limit <= 60.0 and training["rows"] > 50_000 and effective_race_budget > 7.8:
-            effective_race_budget = 7.8
+        if wall_limit <= 48.0 and rnd.dataset_key == "C" and training["rows"] > 50_000 and effective_race_budget > RACE_BUDGET_48S_LARGE_C_CAP:
+            effective_race_budget = RACE_BUDGET_48S_LARGE_C_CAP
             race_deadline_s = min(race_deadline_s, time.monotonic() + effective_race_budget)
+        elif wall_limit <= 60.0 and training["rows"] > 50_000 and effective_race_budget > RACE_BUDGET_60S_LARGE_CAP:
+            effective_race_budget = RACE_BUDGET_60S_LARGE_CAP
+            race_deadline_s = min(race_deadline_s, time.monotonic() + effective_race_budget)
+        if wall_limit <= 48.0 and rnd.dataset_key == "C" and training["rows"] > 50_000:
+            refine_deadline_s = race_deadline_s + 1.0
+        else:
+            refine_deadline_s = timestamp + wall_limit - max(ITERATION_UPLOAD_RESERVE + 4.0, reserved_post_race * 0.65)
 
-        shift_info = None if skip_race else unlabeled_covariate_shift(x_tr, x_va, seed=SEED)
+        # V19 SDK 1.0.5 zero-gray-zone boundary:
+        # - Task A freezes enable_a_train_only_chrono_shift=False by default.
+        # - Tasks B/C use unlabeled_covariate_shift ONLY for read-only drift diagnostics when wall_limit > 48s,
+        #   and NEVER pass x_va-fitted weights to race_candidates.
+        if skip_race or rnd.dataset_key == "A" or wall_limit <= 48.0:
+            shift_info = None
+        else:
+            shift_info = unlabeled_covariate_shift(x_tr, x_va, seed=SEED, transform_fn=None)
         drift_profile = compute_drift_profile(
             rnd.dataset_key,
             rnd.round_index,
@@ -1133,8 +1510,11 @@ def train(rnd):
                 deadline_s=race_deadline_s,
                 telemetry=race_telemetry,
                 seed=SEED,
-                phase1_config={"allow_b_parent_residual": drift_profile["allow_b_parent_residual"]},
-                shift_info=shift_info,
+                phase1_config={
+                    "allow_b_parent_residual": drift_profile["allow_b_parent_residual"],
+                    "enable_c_risk_adjuster": wall_limit > 48.0,
+                },
+                shift_info=None,
                 drift_regime=drift_profile["regime"],
             )
             evaluated = _evaluate_and_refine_candidates(
@@ -1151,6 +1531,7 @@ def train(rnd):
                 pseudo_group_keys=va_pseudo_groups,
                 allow_cond_nasa_tail=allow_cond_tail_base,
                 allow_pareto_nasa_rescue=allow_pareto_rescue,
+                deadline_s=refine_deadline_s,
             )
         race_wall_s = round(time.monotonic() - t_race_start, 3)
 
@@ -1199,7 +1580,7 @@ def train(rnd):
 
         best_eligible = eligible[0] if eligible else None
         allowed_ids = [c["candidate_id"] for c in eligible[:5]]
-        fallback_id = best_eligible["candidate_id"] if best_eligible is not None else "keep"
+        preferred_id = best_eligible["candidate_id"] if best_eligible is not None else "keep"
 
         if not skip_race:
             state["last_race"] = {
@@ -1214,6 +1595,7 @@ def train(rnd):
                 "parent_low_rul_p95": parent_eval["metrics"].get("low_rul_positive_error_p95"),
                 "parent_group_rmse_max": parent_eval["metrics"].get("group_rmse_max"),
             }
+            progress[2]["last_race"] = dict(state["last_race"])
 
         evidence_refs = ["current_release"]
         previous = compact_experiment(attempts[-1] if attempts else None)
@@ -1235,6 +1617,8 @@ def train(rnd):
                 "preferred_candidate_id": "keep",
                 "evidence_refs": [],
             }
+            if previous is not None:
+                prompt_context["previous_candidate"] = previous
         else:
             prompt_context = {
                 "task_id": rnd.dataset_key,
@@ -1250,15 +1634,26 @@ def train(rnd):
                 "drift_z": round(float(drift.get("mean_abs_z_vs_base_scaler", drift.get("mean_abs_z_shift", drift.get("mean_abs_z", 0.0)))), 3),
                 "parent": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
                 "floor": round(float(baseline_eval["metrics"][metric]), 4 if rnd.dataset_key == "A" else 2),
-                "candidate_table": compact_candidate_table(rnd.dataset_key, parent_eval, evaluated, max_rows=4),
+                "candidate_table": compact_candidate_table(
+                    rnd.dataset_key,
+                    parent_eval,
+                    evaluated,
+                    max_rows=max(5, len(allowed_ids)),
+                    required_ids=allowed_ids,
+                ),
                 "allowed_candidate_ids": allowed_ids,
-                "preferred_candidate_id": fallback_id,
+                "preferred_candidate_id": preferred_id,
                 "evidence_refs": evidence_refs,
             }
+            if previous is not None:
+                prompt_context["previous_candidate"] = previous
+            if rnd.dataset_key == "C":
+                prompt_context["metric_units"] = dict(TASK_C_METRIC_UNITS)
 
-        reply = _model(rnd, CANDIDATE_SYSTEM, prompt_context)
+        system_prompt = CANDIDATE_SYSTEM + (TASK_C_UNIT_GUARDRAIL if rnd.dataset_key == "C" else "")
+        reply = _model(rnd, system_prompt, prompt_context)
         choice = parse_candidate_choice_with_fallback(
-            reply.text, allowed_ids, evidence_refs, fallback_id=fallback_id
+            reply.text, allowed_ids, evidence_refs, fallback_id="keep", strict_keep_on_error=True
         )
 
         if choice["kind"] == "keep" or best_eligible is None:
@@ -1282,9 +1677,26 @@ def train(rnd):
                     )
                 else:
                     reason = "本地多候选赛马未发现满足非劣保护且净提升的新候选，跳过宿主上传以节省预算。"
+            elif choice["fallback_used"]:
+                race_outcome = "llm_parse_error_kept_parent"
+                reason = f"27B 回复无法解析为有效决定（{choice.get('parse_error') or 'invalid'}），按保守规则明确保留父检查点。"
             else:
                 race_outcome = "llm_kept_parent"
                 reason = f"模型选择保留父检查点：{choice['hypothesis']}"
+            decision_receipt = {
+                "raw_model_decision": choice.get("raw_candidate_id"),
+                "parse_status": choice.get("parse_status"),
+                "parse_error": choice.get("parse_error"),
+                "fallback_used": bool(choice["fallback_used"]),
+                "raw_evidence_refs": list(choice.get("raw_evidence_refs") or []),
+                "evidence_refs": list(choice.get("evidence_refs") or []),
+                "trained": bool(evaluated),
+                "uploaded_for_measurement": False,
+                "quota_probe": bool(quota_probe),
+                "reload_gate_passed": None,
+                "host_adopted": False,
+            }
+            progress[2]["decision_receipt"] = decision_receipt
             return _finish_iteration(
                 rnd,
                 progress,
@@ -1306,6 +1718,7 @@ def train(rnd):
                         "parent_metrics": _compact_metrics_for_prompt(rnd.dataset_key, parent_eval),
                         "top_rejections": top_rejections,
                         "fallback_used": choice["fallback_used"],
+                        "decision_receipt": decision_receipt,
                     }
                 },
             )
@@ -1337,16 +1750,34 @@ def train(rnd):
             group_keys=va_groups,
             pseudo_group_keys=va_pseudo_groups,
         )
-        verified_gate = v12_gate(
+        verified_gate = _gate_candidate_eval(
             rnd.dataset_key,
             parent_eval,
             cand_eval,
             entity_count=selection["entity_count"],
             baseline_eval=baseline_eval,
-            allow_nasa_tail_slack=allow_cond_tail_base and ("resid" not in reloaded_bundle.family),
+            candidate_family=reloaded_bundle.family,
+            candidate_id=chosen_cand["candidate_id"],
+            candidate_bundle=reloaded_bundle,
+            allow_cond_nasa_tail=allow_cond_tail_base,
             allow_pareto_nasa_rescue=allow_pareto_rescue,
         )
-        if not quota_probe and verified_gate["decision"] != "adopt_candidate":
+        reload_gate_passed = verified_gate["decision"] == "adopt_candidate"
+        if not quota_probe and not reload_gate_passed:
+            progress[2]["decision_receipt"] = {
+                "raw_model_decision": choice.get("raw_candidate_id"),
+                "parse_status": choice.get("parse_status"),
+                "parse_error": choice.get("parse_error"),
+                "fallback_used": bool(choice["fallback_used"]),
+                "raw_evidence_refs": list(choice.get("raw_evidence_refs") or []),
+                "evidence_refs": list(choice.get("evidence_refs") or []),
+                "trained": True,
+                "uploaded_for_measurement": False,
+                "quota_probe": False,
+                "reload_gate_passed": False,
+                "reload_gate_reason": verified_gate["primary_reason"],
+                "host_adopted": False,
+            }
             return _finish_iteration(
                 rnd,
                 progress,
@@ -1360,6 +1791,20 @@ def train(rnd):
         remaining = _remaining_wall(rnd, timestamp)
         progress[2]["remaining_wall_seconds_before_upload"] = round(remaining, 3)
         if remaining < ITERATION_UPLOAD_RESERVE:
+            progress[2]["decision_receipt"] = {
+                "raw_model_decision": choice.get("raw_candidate_id"),
+                "parse_status": choice.get("parse_status"),
+                "parse_error": choice.get("parse_error"),
+                "fallback_used": bool(choice["fallback_used"]),
+                "raw_evidence_refs": list(choice.get("raw_evidence_refs") or []),
+                "evidence_refs": list(choice.get("evidence_refs") or []),
+                "trained": True,
+                "uploaded_for_measurement": False,
+                "quota_probe": bool(quota_probe),
+                "reload_gate_passed": reload_gate_passed,
+                "reload_gate_reason": verified_gate["primary_reason"],
+                "host_adopted": False,
+            }
             return _finish_iteration(
                 rnd,
                 progress,
@@ -1369,11 +1814,14 @@ def train(rnd):
             )
 
         active_components = summarize_active_components(reloaded_bundle)
+        factual_summary = _factual_metric_summary(
+            rnd.dataset_key, chosen_cand["candidate_id"], parent_eval, cand_eval
+        )
         mlp_epochs_after = int(reloaded_bundle.base_mlp.meta.get("epochs", 0))
         mlp_steps_after = int(reloaded_bundle.base_mlp.meta.get("steps", 0))
         mlp_rolled_back = mlp_steps_after < int(identity["steps"])
         report_payload = {
-            "schema_version": 3,
+            "schema_version": 4,
             "task_id": rnd.dataset_key,
             "round": rnd.round_index,
             "candidate_id": chosen_cand["candidate_id"],
@@ -1395,18 +1843,31 @@ def train(rnd):
             "train_rows": training["rows"],
             "validation_rows": selection["rows"],
             "validation_after": cand_eval["metrics"],
+            "factual_metric_summary": factual_summary,
             "post_save_gate": verified_gate,
+            "trained": True,
+            "uploaded_for_measurement": True,
+            "quota_probe": bool(quota_probe),
+            "reload_gate_passed": reload_gate_passed,
             "active_components": active_components,
             "race_wall_seconds": race_wall_s,
             "time_to_first_hybrid_s": race_telemetry.get("time_to_first_hybrid_s"),
             "truncated_stages": race_telemetry.get("truncated_stages", []),
+            "gate_config_sha256": V12_GATE_SHA256,
+            "effective_policy_sha256": EFFECTIVE_POLICY_SHA256,
         }
         (cand_dir / "training.json").write_text(_encode(report_payload) + "\n", encoding="utf-8")
 
         rollback_note = "（融合优先保留活跃旧主干）" if mlp_rolled_back else ""
+        gate_note = (
+            "落盘回读通过完整保护门。"
+            if reload_gate_passed
+            else f"仅用于最低测量次数探针上传（落盘回读保护门未通过：{verified_gate['primary_reason']}）。"
+        )
         change_summary = (
-            f"V16本地赛马选出 {chosen_cand['candidate_id']} ({chosen_cand['family']})，"
-            f"BaseMLP 步数 {identity['steps']}->{mlp_steps_after}{rollback_note}，落盘回读通过完整保护门。"
+            f"V20本地赛马选出 {chosen_cand['candidate_id']} ({chosen_cand['family']})，"
+            f"实测对比：{factual_summary}；"
+            f"BaseMLP 步数 {identity['steps']}->{mlp_steps_after}{rollback_note}，{gate_note}"
         )
         record = {
             "round": rnd.round_index,
@@ -1428,10 +1889,18 @@ def train(rnd):
             "validation_sha256": selection["sha256"],
             "hypothesis": choice["hypothesis"],
             "expected_evidence": choice["expected_evidence"],
-            "evidence_refs": choice["evidence_refs"],
+            "factual_metric_summary": factual_summary,
+            "raw_evidence_refs": list(choice.get("raw_evidence_refs") or []),
+            "evidence_refs": list(choice.get("evidence_refs") or []),
+            "parse_status": choice.get("parse_status"),
             "parent_metrics": parent_eval["metrics"],
             "candidate_metrics": cand_eval["metrics"],
             "gate_reason": verified_gate["primary_reason"],
+            "trained": True,
+            "uploaded_for_measurement": True,
+            "quota_probe": bool(quota_probe),
+            "reload_gate_passed": reload_gate_passed,
+            "host_adopted": False,
             "cost": {"wall_seconds": round(time.monotonic() - timestamp, 3), "race_wall_seconds": race_wall_s},
             "fallback_used": choice["fallback_used"],
         }
@@ -1442,9 +1911,10 @@ def train(rnd):
 
         progress[2].update(
             candidate=record,
-            gate_reason=chosen_cand["gate"]["primary_reason"],
-            gate_mode=chosen_cand["gate"]["mode"],
+            gate_reason=verified_gate["primary_reason"],
+            gate_mode=verified_gate["mode"],
             gate_config_sha256=V12_GATE_SHA256,
+            effective_policy_sha256=EFFECTIVE_POLICY_SHA256,
             status="locally_measured",
         )
         submit_config = {
@@ -1466,6 +1936,20 @@ def train(rnd):
         if artifact_id == rnd.parent.artifact_id or any(
             item.get("candidate_id") == artifact_id for item in attempts
         ):
+            progress[2]["decision_receipt"] = {
+                "raw_model_decision": choice.get("raw_candidate_id"),
+                "parse_status": choice.get("parse_status"),
+                "parse_error": choice.get("parse_error"),
+                "fallback_used": bool(choice["fallback_used"]),
+                "raw_evidence_refs": list(choice.get("raw_evidence_refs") or []),
+                "evidence_refs": list(choice.get("evidence_refs") or []),
+                "trained": True,
+                "uploaded_for_measurement": True,
+                "quota_probe": bool(quota_probe),
+                "reload_gate_passed": reload_gate_passed,
+                "reload_gate_reason": verified_gate["primary_reason"],
+                "host_adopted": False,
+            }
             return _finish_iteration(
                 rnd,
                 progress,
@@ -1478,6 +1962,20 @@ def train(rnd):
         host_primary = _host_primary(rnd, submitted)
         record.update(candidate_id=artifact_id, race_candidate_id=chosen_cand["candidate_id"], host_primary_metric=host_primary)
         if host_primary is None:
+            progress[2]["decision_receipt"] = {
+                "raw_model_decision": choice.get("raw_candidate_id"),
+                "parse_status": choice.get("parse_status"),
+                "parse_error": choice.get("parse_error"),
+                "fallback_used": bool(choice["fallback_used"]),
+                "raw_evidence_refs": list(choice.get("raw_evidence_refs") or []),
+                "evidence_refs": list(choice.get("evidence_refs") or []),
+                "trained": True,
+                "uploaded_for_measurement": True,
+                "quota_probe": bool(quota_probe),
+                "reload_gate_passed": reload_gate_passed,
+                "reload_gate_reason": verified_gate["primary_reason"],
+                "host_adopted": False,
+            }
             return _finish_iteration(
                 rnd,
                 progress,
@@ -1489,24 +1987,24 @@ def train(rnd):
 
         parent_primary = parent_eval["metrics"][metric]
         verified_reason = verified_gate["primary_reason"]
-        if rnd.dataset_key == "C" and verified_reason == "adopt_pareto_nasa_rescue":
-            pareto_tol = pareto_nasa_rescue_rmse_tol(float(parent_primary))
-            local_rmse = float(cand_eval["metrics"]["rmse"])
-            host_gain = (
-                primary_metric_valid("C", host_primary)
-                and float(host_primary) <= float(parent_primary) + pareto_tol + 1e-9
-                and abs(float(host_primary) - local_rmse) <= 1e-4
-            )
-        else:
-            host_gain = net_primary_gain(rnd.dataset_key, parent_primary, host_primary)
+        host_gain = host_primary_gain_ok(
+            rnd.dataset_key,
+            parent_primary,
+            host_primary,
+            local_primary=cand_eval["metrics"][metric],
+            verified_reason=verified_reason,
+        )
         host_floor_ok = meets_baseline_floor(
             rnd.dataset_key, {metric: host_primary}, baseline_eval["metrics"]
         )
-        local_gate_ok = chosen_cand["gate"]["decision"] == "adopt_candidate"
+        local_gate_ok = chosen_cand["gate"]["decision"] == "adopt_candidate" and reload_gate_passed
         adopt = host_gain and host_floor_ok and local_gate_ok
         record["gate_passed"] = adopt
+        record["host_adopted"] = adopt
         if not adopt:
-            if not local_gate_ok:
+            if not reload_gate_passed:
+                record["gate_reason"] = verified_gate["primary_reason"]
+            elif not local_gate_ok:
                 record["gate_reason"] = chosen_cand["gate"]["primary_reason"]
             else:
                 record["gate_reason"] = "host_no_net_gain" if not host_gain else "host_below_baseline_floor"
@@ -1522,6 +2020,24 @@ def train(rnd):
             state["last_race"]["parent_nasa"] = cm_adopted.get("nasa_mean")
             state["last_race"]["parent_low_rul_p95"] = cm_adopted.get("low_rul_positive_error_p95")
             state["last_race"]["parent_group_rmse_max"] = cm_adopted.get("group_rmse_max")
+        if not skip_race and state.get("last_race"):
+            progress[2]["last_race"] = dict(state["last_race"])
+
+        decision_receipt = {
+            "raw_model_decision": choice.get("raw_candidate_id"),
+            "parse_status": choice.get("parse_status"),
+            "parse_error": choice.get("parse_error"),
+            "fallback_used": bool(choice["fallback_used"]),
+            "raw_evidence_refs": list(choice.get("raw_evidence_refs") or []),
+            "evidence_refs": list(choice.get("evidence_refs") or []),
+            "trained": True,
+            "uploaded_for_measurement": True,
+            "quota_probe": bool(quota_probe),
+            "reload_gate_passed": reload_gate_passed,
+            "reload_gate_reason": verified_gate["primary_reason"],
+            "host_adopted": adopt,
+        }
+        progress[2]["decision_receipt"] = decision_receipt
 
         return _finish_iteration(
             rnd,
@@ -1536,6 +2052,7 @@ def train(rnd):
                 "race_candidate_id": chosen_cand["candidate_id"],
                 "family": chosen_cand["family"],
                 "fallback_used": choice["fallback_used"],
+                "decision_receipt": decision_receipt,
             },
         )
 

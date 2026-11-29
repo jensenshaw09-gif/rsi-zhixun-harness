@@ -45,7 +45,7 @@ class V17UpgradesTests(unittest.TestCase):
         b3600_norm, _, _ = cs._compute_race_window(3600.0, 3570.0, False)
         b3600_ref, _, _ = cs._compute_race_window(3600.0, 3570.0, True)
         self.assertAlmostEqual(b48_norm, 16.0, places=6)
-        self.assertAlmostEqual(b120_ref, 8.0, places=6)
+        self.assertAlmostEqual(b120_ref, cs.RACE_BUDGET_REFRESH_CAP, places=6)
         self.assertAlmostEqual(b3600_norm, 32.0, places=6)
         self.assertAlmostEqual(b3600_ref, 20.0, places=6)
         self.assertIn(0.30, cs.BLEND_REFINEMENT_ALPHAS)
