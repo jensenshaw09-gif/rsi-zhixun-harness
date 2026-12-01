@@ -1,8 +1,36 @@
-# 智训引擎 V18 参赛源码（`zhixun-harness:1.0.5-v18`）
+# 智训引擎 V20 参赛源码（`zhixun-harness:1.0.5-v20`）
 
-本仓库基于官方 **`Contest Harness SDK 1.0.5`**（SHA-256 `bb5c616081de975d8f932a20cc00fd489e701e7585b69fdb52982bd669a305e6`，协议 `contest.harness.workspace.v2`）与 `Qwen/Qwen3.8-27B` 宿主训练师网关构建。在 **V16.5**（正式评测 `a1fb582a`，`22.760073/35`，资源效率与抗遗忘双 `5/5`）与 **V17** 基础上完成了底层合规与泛化重构，并在平台试运行 `855b5e92`（v14）取得三线隐藏集全面跃升（**Task A F1 `0.917202`**、**Task B RMSE `74.0501`**、**Task C RMSE `54.0719` / NASA `330.69 亿`**）。
+`main` 包含 V20 参赛源码，基于官方 **Contest Harness SDK 1.0.5**（协议 `contest.harness.workspace.v2`）。V20 源码提交为 [`174e749`](https://github.com/jensenshaw09-gif/rsi-zhixun-harness/commit/174e7490ee617f901e92315de20f6935211b3d64)，已由 [`e82c4c4`](https://github.com/jensenshaw09-gif/rsi-zhixun-harness/commit/e82c4c4ebd5cdbfa8855c66f969c13ebde62daf4) 合入 `main`。
 
-## V18 核心升级
+## V20 主要变更
+
+- 更新混合模型的去重和父模型恢复逻辑。
+- 加强评测回执的字段校验与解析。
+- 更新 Task C 的 R5 + R9 策略。
+
+## 构建与本地验证
+
+```powershell
+.\runtime\contest\build.ps1 -SdkArchive $sdk105 -OfficialBaselines $baselines -OutputTar ..\harness.tar
+docker run --rm --network none --read-only zhixun-harness:1.0.5-v20 python3 /app/harness.py describe
+```
+
+运行本地单元与回归测试：
+
+```powershell
+$env:PYTHONPATH = "$(Resolve-Path .\src);$(Resolve-Path .\runtime\contest)"
+python -m pytest -q runtime/contest
+```
+
+构建脚本会核对 SDK 归档的 SHA-256：`bb5c616081de975d8f932a20cc00fd489e701e7585b69fdb52982bd669a305e6`。
+
+## 历史版本
+
+以下是旧版记录，不作为 V20 的评测结果。
+
+V18 文档记录：在 **V16.5**（正式评测 `a1fb582a`，`22.760073/35`，资源效率与抗遗忘双 `5/5`）与 **V17** 基础上完成了底层合规与泛化重构，并在平台试运行 `855b5e92`（v14）取得三线隐藏集全面跃升（**Task A F1 `0.917202`**、**Task B RMSE `74.0501`**、**Task C RMSE `54.0719` / NASA `330.69 亿`**）。
+
+### V18 核心升级
 
 1. **严格 SDK `1.0.5` 合规边界与无打乱时序块 OOF（`hybrid_models.py`）**：
    - 新增 `_contiguous_block_splits`（零 `meta` 依赖、保序连续分块，彻底替代 `StratifiedKFold(shuffle=True)` 防相邻快照泄漏）；
@@ -18,17 +46,3 @@
 4. **A / B / C 无标签协变量偏移加权与无实体护栏**：
    - `unlabeled_covariate_shift`（仅用无标签 `x_tr` vs `x_va`）在 `domain_auc >= 0.65` 或 `mean_abs_z_shift >= 0.25` 时追加 `*_iw` 加权候选（助力 Task A 隐藏 F1 升至 `0.9172`）；
    - `build_pseudo_group_keys` 为无 `meta` 公开验证集构造伪分组退化护卫。
-
-## 构建与本地验证
-
-```powershell
-.\runtime\contest\build.ps1 -SdkArchive $sdk105 -OfficialBaselines $baselines -OutputTar ..\harness.tar
-docker run --rm --network none --read-only zhixun-harness:1.0.5-v18 python3 /app/harness.py describe
-```
-
-运行全量单元、合规（`y_val` 隔离、零残差还原、纯 Python/批量一致）与回归测试（`76 passed, 47 subtests passed`）：
-
-```powershell
-$env:PYTHONPATH = "$(Resolve-Path .\src);$(Resolve-Path .\runtime\contest)"
-python -m pytest -q runtime/contest
-```
